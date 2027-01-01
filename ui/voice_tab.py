@@ -2944,6 +2944,8 @@ let _liveMediaDest = null;
 let _liveSilentOsc = null;
 let _userEndedLiveCall = false;
 let _liveReconnectTimer = null;
+let _liveReconnectAttempts = 0;
+let _livePingTimer = null;
 
 // 1-second silent PCM WAV (8kHz mono) keeps Android/iOS media session alive on lock screen
 const _SILENT_WAV_URI = "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
@@ -3133,9 +3135,12 @@ function updateLiveTranscript(ev) {
 function stopGeminiLiveCall(reasonText, allowReconnect = false) {
   if (!allowReconnect) {
     _userEndedLiveCall = true;
+    _liveReconnectAttempts = 0;
     clearTimeout(_liveReconnectTimer);
     _liveReconnectTimer = null;
   }
+  clearInterval(_livePingTimer);
+  _livePingTimer = null;
   geminiLiveActive = false;
   clearInterval(liveCallTimer);
   liveCallTimer = null;
@@ -3265,7 +3270,16 @@ async function startGeminiLiveCall() {
         startLiveMode();
         return;
       }
-      if (msg.type === "ready") {
+      if (msg.type === "pong") {
+        return;
+      } else if (msg.type === "ready") {
+        _liveReconnectAttempts = 0;
+        clearInterval(_livePingTimer);
+        _livePingTimer = setInterval(() => {
+          if (geminiLiveWs && geminiLiveWs.readyState === 1) {
+            try { geminiLiveWs.send(JSON.stringify({ type: "ping" })); } catch (e) {}
+          }
+        }, 15000);
         if (latencyBadge) latencyBadge.textContent = "🟢 Live · " + (msg.voice || "Fola");
         setState("listening", "📞 লাইভ কল সংযুক্ত! সরাসরি বাংলায় কথা বলুন...");
         liveCallStartTs = Date.now();
@@ -3310,23 +3324,43 @@ async function startGeminiLiveCall() {
         if (typeof refreshReminders === "function") refreshReminders();
         if (typeof refreshExecList === "function") refreshExecList();
       } else if (msg.type === "reconnect_required") {
-        stopGeminiLiveCall("🔄 সেশন রিফ্রেশ প্রয়োজন — আবার কল বাটনে ক্লিক করুন।");
+        if (!_userEndedLiveCall && _liveReconnectAttempts < 5) {
+          _liveReconnectAttempts++;
+          stopGeminiLiveCall("🔄 সেশন অটো-রিফ্রেশ হচ্ছে...", true);
+          _liveReconnectTimer = setTimeout(() => {
+            if (!_userEndedLiveCall && !geminiLiveActive) startGeminiLiveCall();
+          }, 1000);
+        } else {
+          stopGeminiLiveCall("🔄 সেশন রিফ্রেশ প্রয়োজন — আবার কল বাটনে ক্লিক করুন।");
+        }
       } else if (msg.type === "error") {
-        appendBubble("bot", "⚠️ " + (msg.message || "লাইভ কল এরর"));
-        stopGeminiLiveCall("⚠️ " + (msg.message || "লাইভ কল বিচ্ছিন্ন হয়েছে।"));
+        if (!_userEndedLiveCall && _liveReconnectAttempts < 5) {
+          _liveReconnectAttempts++;
+          const waitMs = Math.min(5000, 1000 * _liveReconnectAttempts);
+          stopGeminiLiveCall("🔄 সংযোগ পুনঃস্থাপন হচ্ছে (" + _liveReconnectAttempts + "/5)...", true);
+          _liveReconnectTimer = setTimeout(() => {
+            if (!_userEndedLiveCall && !geminiLiveActive) startGeminiLiveCall();
+          }, waitMs);
+        } else {
+          appendBubble("bot", "⚠️ " + (msg.message || "লাইভ কল এরর"));
+          stopGeminiLiveCall("⚠️ " + (msg.message || "লাইভ কল বিচ্ছিন্ন হয়েছে।"));
+        }
       }
     };
 
     ws.onerror = () => {
-      if (geminiLiveActive) stopGeminiLiveCall("⚠️ লাইভ কল সংযোগে সমস্যা হয়েছে।");
+      // Let ws.onclose handle clean auto-reconnect without marking _userEndedLiveCall = true
+      if (geminiLiveActive) setState("thinking", "🔄 সংযোগে সাময়িক বিঘ্ন — রিকানেক্ট হচ্ছে...");
     };
     ws.onclose = () => {
       if (geminiLiveActive) {
-        if (!_userEndedLiveCall) {
-          stopGeminiLiveCall("🔄 সংযোগ পুনঃস্থাপন হচ্ছে...", true);
+        if (!_userEndedLiveCall && _liveReconnectAttempts < 5) {
+          _liveReconnectAttempts++;
+          const waitMs = Math.min(5000, 1000 * _liveReconnectAttempts);
+          stopGeminiLiveCall("🔄 সংযোগ পুনঃস্থাপন হচ্ছে (" + _liveReconnectAttempts + "/5)...", true);
           _liveReconnectTimer = setTimeout(() => {
             if (!_userEndedLiveCall && !geminiLiveActive) startGeminiLiveCall();
-          }, 1500);
+          }, waitMs);
         } else {
           stopGeminiLiveCall("📞 লাইভ কল বিচ্ছিন্ন হয়েছে।");
         }

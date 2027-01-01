@@ -268,6 +268,8 @@ async def run_live_websocket(
                                         "mode": mode,
                                     }
                                 )
+                        elif kind == "ping":
+                            await _safe_send_json({"type": "pong"})
                         elif kind == "audio_stop":
                             await session.send({"event_type": "input.audio.stop"})
                         elif kind == "end":
@@ -373,25 +375,38 @@ async def run_live_websocket(
                                 except json.JSONDecodeError:
                                     raw_args = {}
                             await _safe_send_json({"type": "tool_start", "name": name, "call_id": call_id})
-                            result, is_error = await asyncio.to_thread(execute_live_tool, agent.tools, name, raw_args)
-                            await session.send(
-                                {
-                                    "event_type": "function_result",
-                                    "call_id": call_id,
-                                    "name": name,
-                                    "is_error": is_error,
-                                    "result": result,
-                                }
-                            )
-                            pending_approval = isinstance(result, dict) and result.get("status") == "awaiting_approval"
-                            await _safe_send_json(
-                                {
-                                    "type": "tool_done",
-                                    "name": name,
-                                    "is_error": is_error,
-                                    "pending_approval": pending_approval,
-                                }
-                            )
+
+                            async def _run_tool_async(cid: str = call_id, tname: str = name, targs: dict = raw_args) -> None:
+                                try:
+                                    result, is_error = await asyncio.wait_for(
+                                        asyncio.to_thread(execute_live_tool, agent.tools, tname, targs),
+                                        timeout=14.0,
+                                    )
+                                except asyncio.TimeoutError:
+                                    result, is_error = {"error": f"Tool '{tname}' timed out after 14s"}, True
+                                except Exception as exc:
+                                    result, is_error = {"error": str(exc)[:180]}, True
+                                with contextlib.suppress(Exception):
+                                    await session.send(
+                                        {
+                                            "event_type": "function_result",
+                                            "call_id": cid,
+                                            "name": tname,
+                                            "is_error": is_error,
+                                            "result": result,
+                                        }
+                                    )
+                                pending_approval = isinstance(result, dict) and result.get("status") == "awaiting_approval"
+                                await _safe_send_json(
+                                    {
+                                        "type": "tool_done",
+                                        "name": tname,
+                                        "is_error": is_error,
+                                        "pending_approval": pending_approval,
+                                    }
+                                )
+
+                            asyncio.create_task(_run_tool_async())
 
                         elif et == "interaction.status_update":
                             status = str(_ev_get(ev, "status", "") or "")
