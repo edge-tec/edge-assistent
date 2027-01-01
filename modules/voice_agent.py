@@ -846,7 +846,7 @@ class BanglaVoiceAgent:
                 elif blocked:
                     yield "অ্যাপের অনুরোধসীমা যাচাই করা যায়নি।"
                 elif quota_failures:
-                    yield "বস, Gemini-র রেট লিমিট শেষ হয়ে গেছে। সেটিংস থেকে Grok, ফ্রি Groq/OpenRouter অথবা জিরো-লিমিট In-House AI (Ollama) যোগ করলে আমি স্বয়ংক্রিয়ভাবে সুইচ করে কাজ চালিয়ে যাব।"
+                    yield "বস, Gemini-র অনুরোধের সীমা শেষ হয়ে গেছে। সেটিংস থেকে Grok, ফ্রি Groq/OpenRouter অথবা জিরো-লিমিট In-House AI (Ollama) যোগ করলে আমি স্বয়ংক্রিয়ভাবে সুইচ করে কাজ চালিয়ে যাব।"
                 else:
                     yield "এখন উত্তর পাওয়া যাচ্ছে না। নেটওয়ার্ক ও এআই সেটিংস পরীক্ষা করুন।"
 

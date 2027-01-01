@@ -1334,12 +1334,18 @@ if active_page == "settings":
         fallback_model = st.text_input("Fallback chat model",value=settings.voice_fallback_model)
         fallback_key = st.text_input("Fallback API key",value=settings.voice_fallback_key,type="password")
         fallback_stt = st.text_input("Optional audio transcription model",value=settings.voice_fallback_stt)
-        ready = settings.live_ready()
+        allow_no_vg = st.checkbox(
+            "কণ্ঠ সুরক্ষা (Speaker ONNX) ছাড়াই লাইভ মোড অনুমোদন করুন (Admin Password সক্রিয়)",
+            value=os.getenv("ALLOW_LIVE_WITHOUT_VOICE_GUARD", "").strip().lower() in ("1", "true", "yes", "on"),
+            help="Admin Password চালু থাকলে স্পিকার ONNX মডেল ছাড়াই লাইভ Facebook অটো-রিপ্লাই ও পাবলিশিং চালু করা যাবে।",
+        )
+        ready = settings.live_ready() or (allow_no_vg and not os.getenv("LOCAL_SKIP_AUTH", "").strip().lower() in ("1", "true", "yes"))
         if not ready:
-            st.warning("লাইভ প্রকাশ বন্ধ। অ্যাডমিন লগইন ও Edge Assistant-এর কণ্ঠ সুরক্ষা সেটআপ করুন।")
+            st.warning("লাইভ প্রকাশ বন্ধ। অ্যাডমিন লগইন ও কণ্ঠ সুরক্ষা সেটআপ করুন (অথবা উপরের অপশনটি টিক দিন)।")
         dry_mode = st.checkbox("Dry run — skip external publishing and replies", value=settings.dry_run, disabled=not ready)
         if st.form_submit_button("Save All Settings", icon=":material/save:", type="primary", width="stretch"):
             updates: dict[str, str] = {
+                "ALLOW_LIVE_WITHOUT_VOICE_GUARD": "true" if allow_no_vg else "false",
                 "VOICE_FALLBACK_URL": fallback_url,
                 "VOICE_FALLBACK_MODEL": fallback_model,
                 "VOICE_FALLBACK_KEY": fallback_key,

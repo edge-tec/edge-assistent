@@ -172,7 +172,8 @@ class Settings:
 
     def live_ready(self):
         from modules import access, owner_voice
-        return (not access.local_skip_auth() and owner_voice.ready(self) and access.configured())
+        voice_ok = owner_voice.ready(self) or _as_bool(os.getenv("ALLOW_LIVE_WITHOUT_VOICE_GUARD"), default=False)
+        return (not access.local_skip_auth() and voice_ok and access.configured())
 
     def ensure_dirs(self) -> None:
         self.log_file.parent.mkdir(parents=True, exist_ok=True)
