@@ -629,6 +629,199 @@ class VoiceToolRegistry:
         except Exception as exc:
             return {"connected": False, "page_id": page_id, "error": str(exc)[:160]}
 
+    def get_all_connected_sites_and_details(self) -> dict[str, Any]:
+        """Fetch real-time names, stats, and live status for ALL connected sites & platforms (Facebook Page, YouTube Channel, ToLet24 Edge API, Instagram, WhatsApp, Telegram, Stock Media)."""
+        import concurrent.futures
+        import requests
+        from modules.tolet24_assistant import ToLet24Client
+
+        self.triggered_actions.append("get_all_connected_sites_and_details()")
+        cfg = self.settings
+
+        def _fb() -> dict[str, Any]:
+            return self.get_connected_facebook_page()
+
+        def _yt() -> dict[str, Any]:
+            ch_id = (cfg.youtube_channel_id or "").strip()
+            api_key = (cfg.youtube_api_key or "").strip()
+            if not ch_id or not api_key:
+                return {"connected": False, "message": "YouTube Channel ID বা Data API Key সেট করা নেই।"}
+            try:
+                r = requests.get(
+                    "https://www.googleapis.com/youtube/v3/channels",
+                    params={"part": "snippet,statistics", "id": ch_id, "key": api_key},
+                    timeout=6,
+                )
+                items = (r.json() or {}).get("items") or []
+                if r.status_code == 200 and items:
+                    sn = items[0].get("snippet") or {}
+                    st = items[0].get("statistics") or {}
+                    return {
+                        "connected": True,
+                        "channel_id": ch_id,
+                        "channel_name": sn.get("title", ""),
+                        "handle": sn.get("customUrl", ""),
+                        "subscribers": st.get("subscriberCount"),
+                        "total_views": st.get("viewCount"),
+                        "video_count": st.get("videoCount"),
+                    }
+                return {"connected": False, "channel_id": ch_id, "error": f"HTTP {r.status_code}"}
+            except Exception as exc:
+                return {"connected": False, "channel_id": ch_id, "error": str(exc)[:120]}
+
+        def _tolet24() -> dict[str, Any]:
+            if not cfg.tolet24_fb_assistant or not cfg.tolet24_api_base or not cfg.tolet24_api_key:
+                return {"connected": False, "site": "https://tolet24.com", "message": "ToLet24 Edge API Key বা Base URL সেট করা নেই।"}
+            client = ToLet24Client(
+                base_url=cfg.tolet24_api_base,
+                api_key=cfg.tolet24_api_key,
+                env=cfg.tolet24_env,
+                timeout=6,
+            )
+            areas_res = client.list_areas()
+            if areas_res.get("error"):
+                return {"connected": False, "site": "https://tolet24.com", "api_base": cfg.tolet24_api_base, "error": areas_res["error"]}
+            raw_areas = areas_res.get("areas")
+            area_list = raw_areas if isinstance(raw_areas, list) else (raw_areas.get("areas") or raw_areas.get("data") or [] if isinstance(raw_areas, dict) else [])
+            return {
+                "connected": True,
+                "site": "https://tolet24.com",
+                "api_base": cfg.tolet24_api_base,
+                "env": cfg.tolet24_env,
+                "areas_count": len(area_list),
+                "sample_areas": area_list[:10],
+            }
+
+        def _ig() -> dict[str, Any]:
+            ig_id = (cfg.ig_business_account_id or "").strip()
+            tok = (cfg.fb_page_access_token or "").strip()
+            if not ig_id or not tok:
+                return {"connected": False}
+            try:
+                r = requests.get(
+                    f"https://graph.facebook.com/v21.0/{ig_id}",
+                    params={"fields": "id,username,followers_count,media_count", "access_token": tok},
+                    timeout=6,
+                )
+                d = r.json()
+                if r.status_code == 200 and d.get("id"):
+                    return {"connected": True, "username": d.get("username", ""), "followers": d.get("followers_count"), "media_count": d.get("media_count")}
+                return {"connected": False, "error": f"HTTP {r.status_code}"}
+            except Exception as exc:
+                return {"connected": False, "error": str(exc)[:100]}
+
+        def _wa() -> dict[str, Any]:
+            pid = (cfg.whatsapp_phone_number_id or "").strip()
+            tok = (cfg.whatsapp_access_token or cfg.fb_page_access_token or "").strip()
+            if not pid or not tok:
+                return {"connected": False}
+            try:
+                r = requests.get(
+                    f"https://graph.facebook.com/v21.0/{pid}",
+                    params={"fields": "id,display_phone_number,verified_name", "access_token": tok},
+                    timeout=6,
+                )
+                d = r.json()
+                if r.status_code == 200 and d.get("id"):
+                    return {"connected": True, "phone": d.get("display_phone_number", ""), "verified_name": d.get("verified_name", "")}
+                return {"connected": False, "error": f"HTTP {r.status_code}"}
+            except Exception as exc:
+                return {"connected": False, "error": str(exc)[:100]}
+
+        def _tg() -> dict[str, Any]:
+            tok = (cfg.telegram_bot_token or "").strip()
+            if not tok:
+                return {"connected": False}
+            try:
+                r = requests.get(f"https://api.telegram.org/bot{tok}/getMe", timeout=6)
+                d = r.json()
+                if d.get("ok"):
+                    return {"connected": True, "bot_username": "@" + str((d.get("result") or {}).get("username", ""))}
+                return {"connected": False}
+            except Exception:
+                return {"connected": False}
+
+        tasks = {
+            "facebook_page": _fb,
+            "youtube_channel": _yt,
+            "tolet24": _tolet24,
+            "instagram": _ig,
+            "whatsapp": _wa,
+            "telegram": _tg,
+        }
+        results: dict[str, Any] = {}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            futs = {k: pool.submit(fn) for k, fn in tasks.items()}
+            for k, fut in futs.items():
+                try:
+                    results[k] = fut.result(timeout=8)
+                except Exception as exc:
+                    results[k] = {"connected": False, "error": str(exc)[:100]}
+
+        results["stock_media"] = {
+            "pixabay": bool(cfg.pixabay_api_key),
+            "pexels": bool(cfg.pexels_api_key),
+            "unsplash": bool(cfg.unsplash_access_key),
+            "freesound": bool(cfg.freesound_api_key),
+            "wikimedia_commons": bool(cfg.enable_wikimedia_commons),
+            "openverse": bool(cfg.enable_openverse),
+        }
+        results["app_domain"] = cfg.public_base_url or "https://assistent.edgetec.org"
+        return results
+
+    def search_tolet24_listings(
+        self,
+        area: str = "",
+        max_rent: int | None = None,
+        min_rent: int | None = None,
+        bedroom: int | None = None,
+        tenant_type: str = "",
+        gender: str = "",
+        q: str = "",
+    ) -> dict[str, Any]:
+        """Search live rental listings on ToLet24 (https://tolet24.com) in real time with strict privacy and zero hallucination."""
+        from modules.tolet24_assistant import ToLet24Client
+        self.triggered_actions.append(f"search_tolet24_listings(area={area!r})")
+        client = ToLet24Client(
+            base_url=self.settings.tolet24_api_base,
+            api_key=self.settings.tolet24_api_key,
+            env=self.settings.tolet24_env,
+            search_url=self.settings.tolet24_search_url,
+        )
+        return client.search_listings(
+            area=area,
+            q=q,
+            min_rent=min_rent,
+            max_rent=max_rent,
+            bedroom=bedroom,
+            gender=gender,
+            tenant_type=tenant_type,
+            limit=5,
+        )
+
+    def get_tolet24_site_knowledge(self, topic: str = "") -> dict[str, Any]:
+        """Fetch official grounded information from ToLet24 (About, Services, Contact, Terms, Privacy, Refund, Advertising)."""
+        from modules.tolet24_assistant import ToLet24Client
+        self.triggered_actions.append(f"get_tolet24_site_knowledge(q={topic!r})")
+        client = ToLet24Client(
+            base_url=self.settings.tolet24_api_base,
+            api_key=self.settings.tolet24_api_key,
+            env=self.settings.tolet24_env,
+            knowledge_url=self.settings.tolet24_knowledge_url,
+        )
+        return client.get_site_knowledge(topic=topic)
+
+    def list_tolet24_areas(self) -> dict[str, Any]:
+        """List all rental areas currently supported on ToLet24."""
+        from modules.tolet24_assistant import ToLet24Client
+        self.triggered_actions.append("list_tolet24_areas()")
+        client = ToLet24Client(
+            base_url=self.settings.tolet24_api_base,
+            api_key=self.settings.tolet24_api_key,
+            env=self.settings.tolet24_env,
+        )
+        return client.list_areas()
+
     def check_connected_platforms(self) -> dict[str, Any]:
         """Report recent integration checks including connected Facebook Page name. Direct users to Settings > Test integrations for fresh results."""
         self.triggered_actions.append("check_connected_platforms()")
@@ -771,7 +964,11 @@ class VoiceToolRegistry:
             self.send_whatsapp_message,
             self.launch_full_campaign,
             self.generate_executive_report,
+            self.get_all_connected_sites_and_details,
             self.get_connected_facebook_page,
+            self.search_tolet24_listings,
+            self.get_tolet24_site_knowledge,
+            self.list_tolet24_areas,
             self.check_connected_platforms,
             self.save_business_document,
             self.search_business_knowledge,

@@ -44,6 +44,23 @@ def watch_videos(ops):
         time.sleep(300)
 
 
+def watch_facebook_community(ops):
+    from modules.fb_auto_poller import FacebookAutoPoller
+    while True:
+        try:
+            current = live_settings()
+            if (
+                current.db_path.resolve() == ops.path.resolve()
+                and current.fb_page_id
+                and current.fb_page_access_token
+                and current.gemini_api_key
+            ):
+                FacebookAutoPoller(current).poll_once()
+        except Exception as exc:
+            logging.warning("Facebook auto-poller cycle error (%s)", type(exc).__name__)
+        time.sleep(45)
+
+
 def main():
     cfg = Settings()
     setup_logging(cfg)
@@ -59,6 +76,7 @@ def main():
         threading.Thread(target=monitor,args=(ops,),daemon=True).start()
         threading.Thread(target=deliveries,args=(ops,),daemon=True).start()
         threading.Thread(target=watch_videos,args=(ops,),daemon=True).start()
+        threading.Thread(target=watch_facebook_community,args=(ops,),daemon=True).start()
         next_check = 0
         while True:
             if time.monotonic() >= next_check:
