@@ -1146,26 +1146,33 @@ if active_page == "settings":
             f_meta_verify = st.text_input("Meta Webhook Verify Token", value=settings.meta_webhook_verify_token)
             f_meta_secret = st.text_input("Meta App Secret (Optional)", value=settings.meta_app_secret, type="password")
 
-        st.markdown("##### ToLet24 Facebook Page Assistant (Real-Time Rental Search & Grounded Replies)")
+        st.markdown("##### ToLet24 Facebook Page Assistant (Edge API v1 — Real-Time Rental Search)")
         t1, t2 = st.columns(2)
         with t1:
             f_t24_enabled = st.checkbox(
                 "Enable Official ToLet24 Facebook Page Assistant (DMs & Comments)",
                 value=settings.tolet24_fb_assistant,
-                help="চালু থাকলে Facebook Page-এর সব DM ও কমেন্টে ToLet24 API (searchListings ও getSiteKnowledge) দিয়ে রিয়েল-টাইম উত্তর দেবে।",
+                help="চালু থাকলে Facebook Page-এর সব DM ও কমেন্টে ToLet24 Edge API v1 (searchListings, getListingById, getSiteKnowledge, listAreas) দিয়ে রিয়েল-টাইম উত্তর দেবে।",
             )
-            f_t24_base = st.text_input("ToLet24 Site / API Base URL", value=settings.tolet24_api_base, placeholder="https://tolet24.com")
-            f_t24_key = st.text_input("ToLet24 API Key (Optional)", value=settings.tolet24_api_key, type="password")
+            f_t24_base = st.text_input("ToLet24 Edge API Base URL", value=settings.tolet24_api_base, placeholder="http://localhost:4000")
+            f_t24_key = st.text_input("ToLet24 X-API-Key", value=settings.tolet24_api_key, type="password")
+            f_t24_whsec = st.text_input("ToLet24 Webhook HMAC Secret", value=settings.tolet24_webhook_secret, type="password")
         with t2:
+            f_t24_env = st.selectbox(
+                "ToLet24 Listing URL Mode (env)",
+                options=["production", "local"],
+                index=0 if settings.tolet24_env != "local" else 1,
+                help="production -> https://tolet24.com/tolet/<id> | local -> https://tolet24.test/tolet/<id>",
+            )
             f_t24_search = st.text_input(
-                "ToLet24 searchListings API URL (Optional Override)",
+                "ToLet24 searchListings URL Override (Optional)",
                 value=settings.tolet24_search_url,
-                placeholder="https://tolet24.com/api/listings/search",
+                placeholder="Default: <BASE_URL>/api/v1/listings/search",
             )
             f_t24_know = st.text_input(
-                "ToLet24 getSiteKnowledge API URL (Optional Override)",
+                "ToLet24 getSiteKnowledge URL Override (Optional)",
                 value=settings.tolet24_knowledge_url,
-                placeholder="https://tolet24.com/api/knowledge",
+                placeholder="Default: <BASE_URL>/api/v1/knowledge",
             )
 
         st.divider()
@@ -1235,9 +1242,11 @@ if active_page == "settings":
                 "FB_PAGE_ACCESS_TOKEN": f_fb_token,
                 "TOLET24_FB_ASSISTANT": "true" if f_t24_enabled else "false",
                 "TOLET24_API_BASE": f_t24_base.strip().rstrip("/"),
+                "TOLET24_ENV": f_t24_env,
                 "TOLET24_SEARCH_URL": f_t24_search.strip(),
                 "TOLET24_KNOWLEDGE_URL": f_t24_know.strip(),
                 "TOLET24_API_KEY": f_t24_key.strip(),
+                "TOLET24_WEBHOOK_SECRET": f_t24_whsec.strip(),
                 "IG_BUSINESS_ACCOUNT_ID": f_ig_id,
                 "TIKTOK_ACCESS_TOKEN": f_tt_token,
                 "PUBLIC_BASE_URL": f_pub_url.rstrip("/"),

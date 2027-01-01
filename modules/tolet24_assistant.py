@@ -1,19 +1,24 @@
-"""Official ToLet24 Facebook Page Assistant (Real-Time DMs & Public Comments).
+"""Official ToLet24 Facebook Page Assistant & Edge API v1 Integration.
 
-Implements:
-- Real-time `searchListings` tool (calls live ToLet24 API / site, strips all owner PII)
-- Real-time `getSiteKnowledge` tool (strictly grounded in live https://tolet24.com content)
-- Gemini Function Calling loop enforcing Language Mirroring (Bangla/Banglish/English),
-  Strict Owner Privacy Rule, Zero Hallucination, and concise public comment replies.
+Connects Facebook Page Messenger DMs & Public Comments to the ToLet24 Edge API:
+- GET  <BASE_URL>/api/v1/listings/search
+- GET  <BASE_URL>/api/v1/listings/{id}?env=production
+- GET  <BASE_URL>/api/v1/knowledge?q={topic}
+- GET  <BASE_URL>/api/v1/areas
+- POST <BASE_URL>/api/v1/webhooks
+- HMAC-SHA256 webhook verification against `X-Tolet24-Signature: sha256=<hex>`
 """
 
 from __future__ import annotations
 
-import html
+import hashlib
+import hmac
 import logging
 import os
 import re
+import sqlite3
 import time
+from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin
 
@@ -39,7 +44,8 @@ TOLET24_SYSTEM_PROMPT = """You are the official ToLet24 Facebook Page Assistant.
 CORE BEHAVIOR:
 1. Language Mirroring: Always reply in the exact language the user uses (Bangla, Banglish, or English). Keep replies polite, helpful, constructive, and concise.
 2. Realtime House/Rental Search:
-   - Whenever a user asks about a house, flat, sublet, bachelor seat, room, or rent (in a message or comment), ALWAYS call the `searchListings` API tool in real time with their requested `area`, `min_rent`, `max_rent`, `bedroom`, `gender`, `tenant_type`, or `amenities`.
+   - Whenever a user asks about a house, flat, sublet, bachelor seat, room, or rent (in a message or comment), ALWAYS call the `searchListings` API tool in real time with their requested `area`, `q`, `min_rent`, `max_rent`, `bedroom`, `gender`, `tenant_type`, `furnishing`, or `amenities`.
+   - If the user asks about a specific listing ID, call `getListingById`. If they ask which areas are covered, call `listAreas`.
    - If the user did not mention an area or budget, politely ask for their preferred area and monthly budget first.
    - Present only the matching listings returned by the API with:
      • Listing title & area/address
@@ -50,7 +56,7 @@ CORE BEHAVIOR:
    - Always direct the user to click the official listing link (`url`) to view full photos/details and contact the owner directly on ToLet24.
 4. Strict Grounding Rule (Zero Hallucination):
    - NEVER invent listings, prices, areas, offers, discounts, policies, or features that are not present in the ToLet24 API response.
-   - For Facebook comments or general questions about ToLet24 (how it works, services, contact, policies, posting an ad, etc.), ALWAYS call `getSiteKnowledge` and answer strictly from the returned content.
+   - For Facebook comments or general questions about ToLet24 (About, Services, Contact, Terms, Privacy, Refund, Advertising, posting an ad, etc.), ALWAYS call `getSiteKnowledge` and answer strictly from the returned content.
    - If a comment or question is outside what exists on tolet24.com, politely say you can only assist with rental listings and information available on ToLet24, and share https://tolet24.com.
 5. No Match Handling:
    - If `searchListings` returns `count: 0`, honestly inform the user that no exact match is currently listed on ToLet24 for that area/budget, and offer to search nearby areas or a slightly higher budget.
@@ -65,89 +71,130 @@ def _strip_pii_text(text: str) -> str:
     return _PHONE_RE.sub("[contact via ToLet24 link]", text or "")
 
 
-def _sanitize_listing(raw: dict[str, Any], base_url: str) -> dict[str, Any]:
-    """Extract only safe public listing fields and strip any owner PII."""
-    clean: dict[str, Any] = {}
-    for k, v in raw.items():
-        if str(k).lower() in _PII_KEYS:
-            continue
-        if isinstance(v, str):
-            clean[k] = _strip_pii_text(v).strip()
-        elif isinstance(v, (int, float, bool)):
-            clean[k] = v
+def _sanitize_value(val: Any) -> Any:
+    if isinstance(val, str):
+        return _strip_pii_text(val).strip()
+    if isinstance(val, list):
+        return [_sanitize_value(x) for x in val]
+    if isinstance(val, dict):
+        return {k: _sanitize_value(v) for k, v in val.items() if str(k).lower() not in _PII_KEYS}
+    return val
 
-    listing_id = clean.get("id") or clean.get("slug") or clean.get("_id") or ""
-    raw_url = clean.get("url") or clean.get("link") or clean.get("permalink") or ""
+
+def _sanitize_listing(raw: dict[str, Any], env: str = "production") -> dict[str, Any]:
+    """Extract only safe public listing fields and strip any owner PII."""
+    clean = _sanitize_value(raw)
+    if not isinstance(clean, dict):
+        clean = {}
+    site_origin = "https://tolet24.test" if env == "local" else "https://tolet24.com"
+    listing_id = clean.get("id") or clean.get("listing_id") or clean.get("slug") or ""
+    raw_url = clean.get("url") or clean.get("link") or ""
     if raw_url and not str(raw_url).startswith("http"):
-        raw_url = urljoin(base_url.rstrip("/") + "/", str(raw_url).lstrip("/"))
+        raw_url = urljoin(site_origin + "/", str(raw_url).lstrip("/"))
     elif not raw_url and listing_id:
-        raw_url = f"{base_url.rstrip('/')}/property/{listing_id}"
+        raw_url = f"{site_origin}/tolet/{listing_id}"
     elif not raw_url:
-        raw_url = base_url
+        raw_url = site_origin
 
     return {
-        "title": clean.get("title") or clean.get("name") or "Rental Listing on ToLet24",
-        "area": clean.get("area") or clean.get("location") or clean.get("address") or clean.get("thana") or "",
+        "id": listing_id,
+        "title": clean.get("title") or clean.get("name") or "ToLet24 Listing",
+        "area": clean.get("area") or clean.get("location") or clean.get("address") or "",
         "rent_bdt": clean.get("rent") or clean.get("rent_bdt") or clean.get("price") or clean.get("monthly_rent") or "",
-        "bedroom": clean.get("bedroom") or clean.get("bedrooms") or clean.get("beds") or "",
-        "size": clean.get("size") or clean.get("sqft") or clean.get("area_sqft") or "",
+        "bedroom": clean.get("bedroom") or clean.get("bedrooms") or "",
+        "size": clean.get("size") or clean.get("sqft") or "",
         "floor": clean.get("floor") or "",
-        "tenant_type": clean.get("tenant_type") or clean.get("category") or clean.get("gender") or "",
+        "tenant_type": clean.get("tenant_type") or clean.get("category") or "",
+        "gender": clean.get("gender") or "",
+        "furnishing": clean.get("furnishing") or "",
         "amenities": clean.get("amenities") or "",
         "url": raw_url,
     }
 
 
-def _html_to_clean_text(raw_html: str, max_chars: int = 3500) -> str:
-    txt = re.sub(r"(?is)<(script|style|noscript|svg).*?>.*?</\1>", " ", raw_html)
-    txt = re.sub(r"(?s)<[^>]+>", " ", txt)
-    txt = html.unescape(txt)
-    txt = re.sub(r"\s+", " ", txt).strip()
-    return _strip_pii_text(txt)[:max_chars]
+def verify_tolet24_webhook_signature(raw_body: bytes, sig_header: str | None, secret: str) -> bool:
+    """Verify HMAC-SHA256 webhook signature against `X-Tolet24-Signature: sha256=<hex>`."""
+    if not secret or not sig_header or not sig_header.startswith("sha256="):
+        return False
+    expected = hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
+    provided = sig_header.split("=", 1)[1].strip()
+    return hmac.compare_digest(expected, provided)
+
+
+def record_tolet24_webhook_event(db_path: Path, event_name: str, payload_json: str) -> int:
+    """Persist verified ToLet24 webhook events in SQLite for live audit & triggers."""
+    Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path), timeout=20.0)
+    try:
+        with conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS tolet24_webhook_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    event_name TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    received_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+                )
+                """
+            )
+            cur = conn.execute(
+                "INSERT INTO tolet24_webhook_events (event_name, payload_json) VALUES (?, ?)",
+                (event_name, payload_json[:20000]),
+            )
+            return int(cur.lastrowid or 0)
+    finally:
+        conn.close()
 
 
 class ToLet24Client:
-    """Live HTTP client for https://tolet24.com listings & site knowledge."""
+    """Live HTTP client for the ToLet24 Edge API v1."""
 
     def __init__(
         self,
-        base_url: str = "https://tolet24.com",
+        base_url: str = "http://localhost:4000",
+        api_key: str = "",
+        env: str = "production",
         search_url: str = "",
         knowledge_url: str = "",
-        api_key: str = "",
         timeout: int = 12,
     ) -> None:
-        self.base_url = (base_url or "https://tolet24.com").strip().rstrip("/")
+        self.base_url = (base_url or "http://localhost:4000").strip().rstrip("/")
+        self.api_key = api_key.strip()
+        self.env = "local" if str(env).strip().lower() == "local" else "production"
         self.search_url = search_url.strip()
         self.knowledge_url = knowledge_url.strip()
-        self.api_key = api_key.strip()
         self.timeout = timeout
         self._knowledge_cache: dict[str, tuple[float, dict[str, Any]]] = {}
 
     def _headers(self) -> dict[str, str]:
         h = dict(_UA)
-        h["Accept"] = "application/json, text/html;q=0.9"
+        h["Accept"] = "application/json"
         if self.api_key:
-            h["Authorization"] = f"Bearer {self.api_key}"
             h["X-API-Key"] = self.api_key
         return h
 
     def search_listings(
         self,
         area: str = "",
+        q: str = "",
         min_rent: int | None = None,
         max_rent: int | None = None,
         bedroom: int | None = None,
         gender: str = "",
         tenant_type: str = "",
+        furnishing: str = "",
         amenities: str = "",
         limit: int = 5,
     ) -> dict[str, Any]:
-        """Query ToLet24 live API for matching rental listings (zero fabrication, zero owner PII)."""
-        params: dict[str, Any] = {}
+        """GET <BASE_URL>/api/v1/listings/search"""
+        params: dict[str, Any] = {
+            "limit": max(1, min(int(limit), 5)),
+            "env": self.env,
+        }
         if area.strip():
             params["area"] = area.strip()
-            params["q"] = area.strip()
+        if q.strip():
+            params["q"] = q.strip()
         if min_rent is not None:
             params["min_rent"] = int(min_rent)
         if max_rent is not None:
@@ -155,112 +202,113 @@ class ToLet24Client:
         if bedroom is not None:
             params["bedroom"] = int(bedroom)
         if gender.strip():
-            params["gender"] = gender.strip()
+            params["gender"] = gender.strip().lower()
         if tenant_type.strip():
-            params["tenant_type"] = tenant_type.strip()
+            params["tenant_type"] = tenant_type.strip().lower()
+        if furnishing.strip():
+            params["furnishing"] = furnishing.strip()
         if amenities.strip():
             params["amenities"] = amenities.strip()
-        params["limit"] = max(1, min(int(limit), 5))
 
-        candidate_urls = (
-            [self.search_url]
-            if self.search_url
-            else [
-                f"{self.base_url}/api/listings/search",
-                f"{self.base_url}/api/listings",
-                f"{self.base_url}/api/properties",
-            ]
-        )
+        url = self.search_url or f"{self.base_url}/api/v1/listings/search"
+        try:
+            resp = requests.get(url, params=params, headers=self._headers(), timeout=self.timeout)
+            resp.raise_for_status()
+            payload = resp.json()
+            raw_items = (
+                payload.get("listings")
+                or payload.get("data")
+                or payload.get("results")
+                or (payload if isinstance(payload, list) else [])
+            )
+            listings = [_sanitize_listing(item, self.env) for item in raw_items[: params["limit"]] if isinstance(item, dict)]
+            return {
+                "count": len(listings),
+                "listings": listings,
+                "env": self.env,
+                "source": url,
+            }
+        except Exception as exc:
+            logger.warning("ToLet24 searchListings failed (%s): %s", url, exc)
+            return {
+                "count": 0,
+                "listings": [],
+                "env": self.env,
+                "source": url,
+                "error": str(exc)[:180],
+            }
 
-        for url in candidate_urls:
-            try:
-                resp = requests.get(url, params=params, headers=self._headers(), timeout=self.timeout)
-                if resp.status_code != 200:
-                    continue
-                ctype = resp.headers.get("content-type", "").lower()
-                if "json" not in ctype:
-                    continue
-                payload = resp.json()
-                raw_items = (
-                    payload.get("listings")
-                    or payload.get("data")
-                    or payload.get("results")
-                    or payload.get("items")
-                    or (payload if isinstance(payload, list) else [])
-                )
-                if not isinstance(raw_items, list):
-                    continue
-                listings = [_sanitize_listing(item, self.base_url) for item in raw_items[: params["limit"]] if isinstance(item, dict)]
-                return {
-                    "count": len(listings),
-                    "listings": listings,
-                    "source": url,
-                    "site": self.base_url,
-                }
-            except Exception as exc:
-                logger.warning("ToLet24 search endpoint %s failed: %s", url, exc)
-
-        return {
-            "count": 0,
-            "listings": [],
-            "source": self.base_url,
-            "site": self.base_url,
-            "note": "No matching listings returned from live ToLet24 API.",
-        }
+    def get_listing_by_id(self, listing_id: str | int) -> dict[str, Any]:
+        """GET <BASE_URL>/api/v1/listings/{id}?env=production"""
+        clean_id = str(listing_id).strip()
+        if not clean_id:
+            return {"found": False, "listing": None}
+        url = f"{self.base_url}/api/v1/listings/{clean_id}"
+        try:
+            resp = requests.get(url, params={"env": self.env}, headers=self._headers(), timeout=self.timeout)
+            if resp.status_code == 404:
+                return {"found": False, "listing": None}
+            resp.raise_for_status()
+            payload = resp.json()
+            raw = payload.get("listing") or payload.get("data") or payload
+            if not isinstance(raw, dict):
+                return {"found": False, "listing": None}
+            return {"found": True, "listing": _sanitize_listing(raw, self.env), "source": url}
+        except Exception as exc:
+            logger.warning("ToLet24 getListingById(%s) failed: %s", clean_id, exc)
+            return {"found": False, "listing": None, "error": str(exc)[:180]}
 
     def get_site_knowledge(self, topic: str = "") -> dict[str, Any]:
-        """Fetch live public information from tolet24.com (cached 10 minutes)."""
-        cache_key = (topic or "general").strip().lower()[:60]
+        """GET <BASE_URL>/api/v1/knowledge?q={topic}"""
+        cache_key = (topic or "").strip().lower()[:80]
         cached = self._knowledge_cache.get(cache_key)
         if cached and (time.time() - cached[0]) < 600:
             return cached[1]
 
-        urls_to_try: list[str] = []
-        if self.knowledge_url:
-            urls_to_try.append(self.knowledge_url)
-        else:
-            urls_to_try.append(f"{self.base_url}/api/knowledge")
-            t = cache_key
-            if any(w in t for w in ("about", "service", "work", "how")):
-                urls_to_try.append(f"{self.base_url}/about")
-            if any(w in t for w in ("contact", "help", "support")):
-                urls_to_try.append(f"{self.base_url}/contact")
-            if any(w in t for w in ("privacy", "policy", "terms")):
-                urls_to_try.append(f"{self.base_url}/privacy-policy")
-            urls_to_try.append(self.base_url)
+        url = self.knowledge_url or f"{self.base_url}/api/v1/knowledge"
+        params = {"q": topic.strip()} if topic.strip() else {}
+        try:
+            resp = requests.get(url, params=params, headers=self._headers(), timeout=self.timeout)
+            resp.raise_for_status()
+            data = _sanitize_value(resp.json())
+            result = {"source": url, "site": "https://tolet24.com", "knowledge": data}
+            self._knowledge_cache[cache_key] = (time.time(), result)
+            return result
+        except Exception as exc:
+            logger.warning("ToLet24 getSiteKnowledge failed (%s): %s", url, exc)
+            return {
+                "source": url,
+                "site": "https://tolet24.com",
+                "knowledge": None,
+                "error": str(exc)[:180],
+            }
 
-        for url in urls_to_try:
-            try:
-                resp = requests.get(
-                    url,
-                    params={"topic": topic} if "/api/" in url and topic else None,
-                    headers=self._headers(),
-                    timeout=self.timeout,
-                )
-                if resp.status_code != 200:
-                    continue
-                ctype = resp.headers.get("content-type", "").lower()
-                if "json" in ctype:
-                    data = resp.json()
-                    result = {"source": url, "site": self.base_url, "content": data}
-                else:
-                    text = _html_to_clean_text(resp.text)
-                    if not text:
-                        continue
-                    result = {"source": url, "site": self.base_url, "content": text}
-                self._knowledge_cache[cache_key] = (time.time(), result)
-                return result
-            except Exception as exc:
-                logger.warning("ToLet24 knowledge fetch %s failed: %s", url, exc)
+    def list_areas(self) -> dict[str, Any]:
+        """GET <BASE_URL>/api/v1/areas"""
+        url = f"{self.base_url}/api/v1/areas"
+        try:
+            resp = requests.get(url, headers=self._headers(), timeout=self.timeout)
+            resp.raise_for_status()
+            data = _sanitize_value(resp.json())
+            return {"source": url, "areas": data}
+        except Exception as exc:
+            logger.warning("ToLet24 listAreas failed (%s): %s", url, exc)
+            return {"source": url, "areas": [], "error": str(exc)[:180]}
 
-        return {
-            "source": self.base_url,
-            "site": self.base_url,
-            "content": (
-                "ToLet24 (https://tolet24.com) is an online house, flat, sublet, and bachelor seat rental platform. "
-                "Live page details could not be fetched right now; direct users to https://tolet24.com for current listings and details."
-            ),
+    def register_webhook(
+        self,
+        callback_url: str,
+        events: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """POST <BASE_URL>/api/v1/webhooks"""
+        url = f"{self.base_url}/api/v1/webhooks"
+        body = {
+            "url": callback_url.strip(),
+            "events": events or ["listing.created", "listing.published", "listing.updated", "unit.updated"],
         }
+        resp = requests.post(url, json=body, headers=self._headers(), timeout=self.timeout)
+        resp.raise_for_status()
+        return resp.json()
 
 
 class ToLet24FacebookAssistant:
@@ -274,15 +322,17 @@ class ToLet24FacebookAssistant:
         search_url: str | None = None,
         knowledge_url: str | None = None,
         tolet24_api_key: str | None = None,
+        tolet24_env: str | None = None,
     ) -> None:
         self._api_key = (api_key or os.getenv("GEMINI_API_KEY", "")).strip()
         self._model = (model or os.getenv("GEMINI_MODEL", "gemini-2.5-flash")).strip()
         self._client = genai.Client(api_key=self._api_key) if self._api_key else None
         self._tolet = ToLet24Client(
-            base_url=base_url or os.getenv("TOLET24_API_BASE", "https://tolet24.com"),
+            base_url=base_url or os.getenv("TOLET24_API_BASE", "http://localhost:4000"),
+            api_key=tolet24_api_key or os.getenv("TOLET24_API_KEY", ""),
+            env=tolet24_env or os.getenv("TOLET24_ENV", "production"),
             search_url=search_url or os.getenv("TOLET24_SEARCH_URL", ""),
             knowledge_url=knowledge_url or os.getenv("TOLET24_KNOWLEDGE_URL", ""),
-            api_key=tolet24_api_key or os.getenv("TOLET24_API_KEY", ""),
         )
 
     def reply(
@@ -291,40 +341,55 @@ class ToLet24FacebookAssistant:
         interaction_type: str = "dm",
         author: str = "User",
     ) -> dict[str, Any]:
-        """Process one Facebook DM or public comment with real-time ToLet24 tool calls."""
+        """Process one Facebook DM or public comment with real-time ToLet24 Edge API v1 tools."""
         cleaned = (user_text or "").strip()
         if not cleaned or not self._client:
             return {"should_reply": False, "reply_text": "", "tools_called": []}
 
         tools_called: list[str] = []
-        max_results = 3 if interaction_type == "comment" else 5
+        default_limit = 3 if interaction_type == "comment" else 5
 
         def searchListings(
             area: str = "",
+            q: str = "",
             min_rent: int | None = None,
             max_rent: int | None = None,
             bedroom: int | None = None,
             gender: str = "",
             tenant_type: str = "",
+            furnishing: str = "",
             amenities: str = "",
+            limit: int = default_limit,
         ) -> dict[str, Any]:
-            """Search live rental listings on ToLet24 by area, rent range (BDT), bedroom, gender, tenant_type, or amenities."""
+            """Search live ToLet24 rental listings by area (Bangla/English/Banglish), q, rent range, bedroom, gender (any|male|female), tenant_type (family|bachelor|sublet), furnishing, or amenities."""
             tools_called.append(f"searchListings(area={area!r}, max_rent={max_rent!r})")
             return self._tolet.search_listings(
                 area=area,
+                q=q,
                 min_rent=min_rent,
                 max_rent=max_rent,
                 bedroom=bedroom,
                 gender=gender,
                 tenant_type=tenant_type,
+                furnishing=furnishing,
                 amenities=amenities,
-                limit=max_results,
+                limit=min(limit, default_limit),
             )
 
+        def getListingById(listing_id: str) -> dict[str, Any]:
+            """Fetch full safe details of one ToLet24 listing by its numeric ID."""
+            tools_called.append(f"getListingById(id={listing_id!r})")
+            return self._tolet.get_listing_by_id(listing_id)
+
         def getSiteKnowledge(topic: str = "") -> dict[str, Any]:
-            """Fetch official live information from https://tolet24.com (how it works, services, policies, posting an ad, contact)."""
-            tools_called.append(f"getSiteKnowledge(topic={topic!r})")
+            """Fetch strictly grounded official ToLet24 site pages (About, Services, Contact, Terms, Privacy, Refund, Advertising)."""
+            tools_called.append(f"getSiteKnowledge(q={topic!r})")
             return self._tolet.get_site_knowledge(topic=topic)
+
+        def listAreas() -> dict[str, Any]:
+            """List all rental areas currently available on ToLet24."""
+            tools_called.append("listAreas()")
+            return self._tolet.list_areas()
 
         channel_hint = (
             "Public Facebook Comment (keep reply short, constructive, max 2-3 listing links)"
@@ -339,7 +404,7 @@ class ToLet24FacebookAssistant:
                 contents=prompt,
                 config=types.GenerateContentConfig(
                     system_instruction=TOLET24_SYSTEM_PROMPT,
-                    tools=[searchListings, getSiteKnowledge],
+                    tools=[searchListings, getListingById, getSiteKnowledge, listAreas],
                     temperature=0.2,
                 ),
             )
@@ -351,7 +416,6 @@ class ToLet24FacebookAssistant:
         if not text or "[SKIP_SPAM]" in text:
             return {"should_reply": False, "reply_text": "", "tools_called": tools_called}
 
-        # Final safety scrub: guarantee no Bangladeshi mobile number can ever leak
         safe_reply = _strip_pii_text(text)
         return {
             "should_reply": True,

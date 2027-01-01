@@ -5,13 +5,18 @@ from __future__ import annotations
 import os
 from typing import Any
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
 from modules.legal_pages import (
     render_data_deletion,
     render_privacy_policy,
     render_terms_and_conditions,
+)
+from modules.tolet24_assistant import (
+    ToLet24Client,
+    record_tolet24_webhook_event,
+    verify_tolet24_webhook_signature,
 )
 
 from api.fb_webhook import receive_webhook, verify_webhook
@@ -231,3 +236,37 @@ def terms_page() -> HTMLResponse:
 @app.get("/data-deletion", response_class=HTMLResponse)
 def data_deletion_page() -> HTMLResponse:
     return HTMLResponse(render_data_deletion())
+
+
+@app.post("/webhook/tolet24")
+async def receive_tolet24_webhook(
+    request: Request,
+    x_tolet24_signature: str | None = Header(default=None, alias="X-Tolet24-Signature"),
+) -> dict[str, Any]:
+    """Receive real-time ToLet24 listing/unit webhooks with HMAC-SHA256 verification."""
+    from config.settings import live_settings
+    cfg = live_settings()
+    if not cfg.tolet24_webhook_secret:
+        raise HTTPException(status_code=503, detail="TOLET24_WEBHOOK_SECRET is not configured.")
+    raw_body = await request.body()
+    if not verify_tolet24_webhook_signature(raw_body, x_tolet24_signature, cfg.tolet24_webhook_secret):
+        raise HTTPException(status_code=403, detail="Invalid X-Tolet24-Signature.")
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = {}
+    event_name = str(payload.get("event") or payload.get("type") or "unknown")
+    event_id = record_tolet24_webhook_event(cfg.db_path, event_name, raw_body.decode("utf-8", errors="replace"))
+    return {"status": "received", "event_id": event_id, "event": event_name}
+
+
+@app.post("/tolet24/register_webhook")
+def register_tolet24_webhook(callback_url: str = "") -> dict[str, Any]:
+    """Register this assistant's /webhook/tolet24 endpoint with the ToLet24 Edge API."""
+    from config.settings import live_settings
+    cfg = live_settings()
+    target_url = callback_url.strip() or (
+        f"{cfg.public_base_url.rstrip('/')}/webhook/tolet24" if cfg.public_base_url else "https://assistent.edgetec.org/webhook/tolet24"
+    )
+    client = ToLet24Client(base_url=cfg.tolet24_api_base, api_key=cfg.tolet24_api_key, env=cfg.tolet24_env)
+    return client.register_webhook(target_url)

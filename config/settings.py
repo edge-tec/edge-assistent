@@ -99,16 +99,20 @@ class Settings:
     )
     meta_app_secret: str = field(default_factory=lambda: os.getenv("META_APP_SECRET", "").strip())
 
-    # Official ToLet24 Facebook Page Assistant (Real-Time Rental Search & Grounded Replies)
+    # Official ToLet24 Facebook Page Assistant (Edge API v1)
     tolet24_fb_assistant: bool = field(
         default_factory=lambda: _as_bool(os.getenv("TOLET24_FB_ASSISTANT"), default=True)
     )
     tolet24_api_base: str = field(
-        default_factory=lambda: os.getenv("TOLET24_API_BASE", "https://tolet24.com").strip().rstrip("/")
+        default_factory=lambda: os.getenv("TOLET24_API_BASE", "http://localhost:4000").strip().rstrip("/")
+    )
+    tolet24_env: str = field(
+        default_factory=lambda: os.getenv("TOLET24_ENV", "production").strip().lower()
     )
     tolet24_search_url: str = field(default_factory=lambda: os.getenv("TOLET24_SEARCH_URL", "").strip())
     tolet24_knowledge_url: str = field(default_factory=lambda: os.getenv("TOLET24_KNOWLEDGE_URL", "").strip())
     tolet24_api_key: str = field(default_factory=lambda: os.getenv("TOLET24_API_KEY", "").strip())
+    tolet24_webhook_secret: str = field(default_factory=lambda: os.getenv("TOLET24_WEBHOOK_SECRET", "").strip())
 
     # TikTok Content Posting API v2
     tiktok_access_token: str = field(default_factory=lambda: os.getenv("TIKTOK_ACCESS_TOKEN", "").strip())

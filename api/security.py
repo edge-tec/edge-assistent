@@ -4,7 +4,7 @@ from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 from modules import access
 
-PUBLIC = {"/", "/health", "/voice/health", "/webhook", "/webhook/whatsapp",
+PUBLIC = {"/", "/health", "/voice/health", "/webhook", "/webhook/whatsapp", "/webhook/tolet24",
           "/manifest.webmanifest", "/sw.js", "/auth/login", "/auth/youtube/callback",
           "/pwa/icon-192.png", "/pwa/icon-512.png", "/pwa/apple-touch-icon.png",
           "/privacy", "/terms", "/data-deletion"}

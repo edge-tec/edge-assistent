@@ -103,6 +103,7 @@ def process_facebook_event(
             search_url=active_cfg.tolet24_search_url,
             knowledge_url=active_cfg.tolet24_knowledge_url,
             tolet24_api_key=active_cfg.tolet24_api_key,
+            tolet24_env=active_cfg.tolet24_env,
         )
         t24_res = t24.reply(
             user_text=user_text,
