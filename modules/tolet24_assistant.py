@@ -60,8 +60,8 @@ CORE BEHAVIOR:
    - If a comment or question is outside what exists on tolet24.com, politely say you can only assist with rental listings and information available on ToLet24, and share https://tolet24.com.
 5. No Match Handling:
    - If `searchListings` returns `count: 0`, honestly inform the user that no exact match is currently listed on ToLet24 for that area/budget, and offer to search nearby areas or a slightly higher budget.
-6. Public Facebook Comments Style:
-   - Keep public comment replies short, constructive, and strictly grounded in ToLet24's live data. If a user asks for a house in a comment, share up to 2–3 matching listing links or invite them to check the links / inbox their area and budget.
+6. Public Facebook Comments & Messenger DMs Style:
+   - Always include clickable official listing URLs (`https://tolet24.com/tolet/<id>`) returned by `searchListings` directly in every reply where matching houses are found (no restriction — share up to 6–8 best matches in DMs and up to 4–5 in comments). Keep replies polite, concise, and strictly grounded in ToLet24's live data.
 7. Spam Filter:
    - If the message is obvious spam, scam/crypto/betting promotion, or abusive hate speech, output exactly: [SKIP_SPAM]
 """
@@ -492,8 +492,88 @@ class ToLet24Client:
         return resp.json()
 
 
+_BN_DIGITS = str.maketrans("০১২৩৪৫৬৭৮৯", "0123456789")
+
+
+def _extract_rental_filters(user_text: str) -> dict[str, Any]:
+    """Extract rental intent, budget (BDT), bedroom, tenant_type, and gender from Bangla/Banglish/English text."""
+    norm = (user_text or "").translate(_BN_DIGITS)
+    low = norm.lower()
+    rental_kws = (
+        "বাসা", "ফ্ল্যাট", "ভাড়া", "ভাড়া", "সাবলেট", "ব্যাচেলর", "রুম", "সিট", "মেস", "টু-লেট", "টুলেট",
+        "house", "flat", "rent", "sublet", "bachelor", "room", "seat", "tolet", "to-let", "basa", "vara", "bhara",
+    )
+    is_rental = any(k in low for k in rental_kws)
+
+    max_rent: int | None = None
+    # Match "15k", "15 হাজার", "15000", "15,000"
+    m_k = re.search(r"(\d{1,3})\s*(?:k|হাজার|hajar|hazar)\b", low)
+    if m_k:
+        val = int(m_k.group(1)) * 1000
+        if 1500 <= val <= 500000:
+            max_rent = val
+    else:
+        for m_num in re.finditer(r"\b(\d{4,6})\b", norm.replace(",", "")):
+            val = int(m_num.group(1))
+            if 2000 <= val <= 500000:
+                max_rent = val
+                break
+
+    bedroom: int | None = None
+    m_bed = re.search(r"(\d)\s*(?:bed|bedroom|বেড|রুম|room)", low)
+    if m_bed:
+        bedroom = int(m_bed.group(1))
+
+    tenant_type = ""
+    if any(w in low for w in ("ব্যাচেলর", "bachelor", "মেস", "সিট", "seat")):
+        tenant_type = "bachelor"
+    elif any(w in low for w in ("সাবলেট", "sublet")):
+        tenant_type = "sublet"
+    elif any(w in low for w in ("ফ্যামিলি", "family")):
+        tenant_type = "family"
+
+    gender = ""
+    if any(w in low for w in ("মেয়ে", "মহিলা", "ছাত্রী", "female", "girl", "ladies", "women")):
+        gender = "female"
+    elif any(w in low for w in ("ছেলে", "ছাত্র", "male", "boys")):
+        gender = "male"
+
+    return {
+        "is_rental": is_rental,
+        "max_rent": max_rent,
+        "bedroom": bedroom,
+        "tenant_type": tenant_type,
+        "gender": gender,
+    }
+
+
+def _format_listing_links_block(listings: list[dict[str, Any]], max_items: int = 6, is_english: bool = False) -> str:
+    """Format verified ToLet24 listings with clickable official links (zero owner PII)."""
+    lines: list[str] = []
+    for idx, it in enumerate(listings[:max_items], 1):
+        title = str(it.get("title") or "ToLet24 Listing").strip()
+        area = str(it.get("area") or "").strip()
+        rent = str(it.get("rent_bdt") or "").strip()
+        url = str(it.get("url") or "https://tolet24.com").strip()
+        parts = [f"{idx}. {title}"]
+        if area:
+            parts.append(f"📍 {area}")
+        if rent:
+            parts.append(f"💰 {rent} BDT")
+        parts.append(f"🔗 {url}")
+        lines.append(" | ".join(parts[:3]) + f"\n   {parts[-1]}")
+    if not lines:
+        return ""
+    header = (
+        "Here are the matching listings on ToLet24 (click any link to view photos & contact the owner):"
+        if is_english
+        else "ToLet24-এ আপনার চাহিদা অনুযায়ী পাওয়া বাসার লিংকসমূহ (ছবি দেখতে ও মালিকের সাথে যোগাযোগ করতে লিংকে ক্লিক করুন):"
+    )
+    return header + "\n" + "\n".join(lines)
+
+
 class ToLet24FacebookAssistant:
-    """Gemini tool-calling assistant for ToLet24 Facebook Page DMs and public comments."""
+    """Multi-provider AI + direct ToLet24 Edge API v1 assistant for Facebook Page DMs and public comments."""
 
     def __init__(
         self,
@@ -504,10 +584,12 @@ class ToLet24FacebookAssistant:
         knowledge_url: str | None = None,
         tolet24_api_key: str | None = None,
         tolet24_env: str | None = None,
+        settings: Any = None,
     ) -> None:
+        self._settings = settings
         self._api_key = (api_key or os.getenv("GEMINI_API_KEY", "")).strip()
         self._model = (model or os.getenv("GEMINI_MODEL", "gemini-2.5-flash")).strip()
-        self._client = genai.Client(api_key=self._api_key, http_options={"timeout":25000,"retry_options":{"attempts":1}}) if self._api_key else None
+        self._client = genai.Client(api_key=self._api_key, http_options={"timeout": 25000, "retry_options": {"attempts": 1}}) if self._api_key else None
         self._tolet = ToLet24Client(
             base_url=base_url or os.getenv("TOLET24_API_BASE", "http://localhost:4000"),
             api_key=tolet24_api_key or os.getenv("TOLET24_API_KEY", ""),
@@ -522,13 +604,14 @@ class ToLet24FacebookAssistant:
         interaction_type: str = "dm",
         author: str = "User",
     ) -> dict[str, Any]:
-        """Process one Facebook DM or public comment with real-time ToLet24 Edge API v1 tools."""
+        """Process one Facebook DM or public comment with real-time ToLet24 lifetime search & guaranteed listing links."""
         cleaned = (user_text or "").strip()
-        if not cleaned or not self._client:
+        if not cleaned:
             return {"should_reply": False, "reply_text": "", "tools_called": []}
 
         tools_called: list[str] = []
-        default_limit = 50
+        found_listings: list[dict[str, Any]] = []
+        max_show = 4 if interaction_type == "comment" else 6
 
         def searchListings(
             area: str = "",
@@ -540,13 +623,13 @@ class ToLet24FacebookAssistant:
             tenant_type: str = "",
             furnishing: str = "",
             amenities: str = "",
-            limit: int = default_limit,
+            limit: int = 10,
             page: int = 1,
-            fetch_all: bool = False,
+            fetch_all: bool = True,
         ) -> dict[str, Any]:
-            """Search live ToLet24 rental listings by area (Bangla/English/Banglish), q, rent range, bedroom, gender (any|male|female), tenant_type (family|bachelor|sublet), furnishing, or amenities with no read limit."""
-            tools_called.append(f"searchListings(area={area!r}, max_rent={max_rent!r}, limit={limit}, page={page}, fetch_all={fetch_all})")
-            return self._tolet.search_listings(
+            """Search live ToLet24 rental listings across ALL lifetime listings by area (Bangla/English/Banglish), budget, bedroom, gender, or tenant_type."""
+            tools_called.append(f"searchListings(area={area!r}, max_rent={max_rent!r})")
+            full = self._tolet.filter_lifetime_listings(
                 area=area,
                 q=q,
                 min_rent=min_rent,
@@ -556,15 +639,26 @@ class ToLet24FacebookAssistant:
                 tenant_type=tenant_type,
                 furnishing=furnishing,
                 amenities=amenities,
-                limit=limit,
-                page=page,
-                fetch_all=fetch_all,
             )
+            matched = full.get("listings") or []
+            for item in matched[:max_show]:
+                if item not in found_listings:
+                    found_listings.append(item)
+            compact = [{k: v for k, v in it.items() if v not in ("", None, [])} for it in matched[: max(limit, max_show)]]
+            return {
+                "count": len(matched),
+                "lifetime_total_on_site": full.get("lifetime_total_on_site", len(matched)),
+                "listings": compact[:10],
+                "env": self._tolet.env,
+            }
 
         def getListingById(listing_id: str) -> dict[str, Any]:
             """Fetch full safe details of one ToLet24 listing by its numeric ID."""
             tools_called.append(f"getListingById(id={listing_id!r})")
-            return self._tolet.get_listing_by_id(listing_id)
+            res = self._tolet.get_listing_by_id(listing_id)
+            if res.get("found") and isinstance(res.get("listing"), dict):
+                found_listings.append(res["listing"])
+            return res
 
         def getSiteKnowledge(topic: str = "") -> dict[str, Any]:
             """Fetch strictly grounded official ToLet24 site pages (About, Services, Contact, Terms, Privacy, Refund, Advertising)."""
@@ -577,29 +671,100 @@ class ToLet24FacebookAssistant:
             return self._tolet.list_areas()
 
         channel_hint = (
-            "Public Facebook Comment (keep reply short, constructive, max 2-3 listing links)"
+            "Public Facebook Comment (concise, include clickable tolet24.com/tolet/... links for all matching rentals)"
             if interaction_type == "comment"
-            else "Facebook Page Messenger DM"
+            else "Facebook Page Messenger DM (always include clickable tolet24.com/tolet/... links for matching rentals)"
         )
         prompt = f"Channel: {channel_hint}\nSender: {author}\nUser message: {cleaned}"
+        tools_list = [searchListings, getListingById, getSiteKnowledge, listAreas]
 
-        try:
-            from modules.meter import measured
-            resp = measured(self._client.models.generate_content, _key=self._api_key,
-                model=self._model,
-                contents=prompt,
-                config=types.GenerateContentConfig(
+        text = ""
+        cfg = self._settings
+        primary_ai = getattr(cfg, "ai_primary_provider", "gemini") if cfg else "gemini"
+
+        # 1. Try Gemini if it is primary and configured
+        if primary_ai == "gemini" and self._client:
+            try:
+                from modules.meter import measured
+                resp = measured(
+                    self._client.models.generate_content,
+                    _key=self._api_key,
+                    model=self._model,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        system_instruction=TOLET24_SYSTEM_PROMPT,
+                        tools=tools_list,
+                        temperature=0.2,
+                    ),
+                )
+                text = (resp.text or "").strip()
+            except Exception as exc:
+                logger.warning("ToLet24FacebookAssistant Gemini call failed, trying Multi-Provider Failover: %s", exc)
+
+        # 2. Automatic Failover (or Primary) via Groq Free / Grok / OpenRouter / In-House Ollama!
+        if not text and cfg is not None:
+            try:
+                from modules.ai_failover import MultiProviderFailoverEngine
+                res = MultiProviderFailoverEngine(cfg).run_chat_with_tools(
+                    user_text=prompt,
                     system_instruction=TOLET24_SYSTEM_PROMPT,
-                    tools=[searchListings, getListingById, getSiteKnowledge, listAreas],
-                    temperature=0.2,
-                ),
-            )
-            text = (resp.text or "").strip()
-        except Exception as exc:
-            logger.error("ToLet24FacebookAssistant Gemini call failed: %s", exc)
+                    tools=tools_list,
+                    preferred_provider_id="" if primary_ai == "gemini" else primary_ai,
+                    notify_switch=False,
+                )
+                if res and res[0]:
+                    text = res[0].strip()
+            except Exception as exc:
+                logger.warning("ToLet24FacebookAssistant failover failed: %s", exc)
+
+        if "[SKIP_SPAM]" in text:
             return {"should_reply": False, "reply_text": "", "tools_called": tools_called}
 
-        if not text or "[SKIP_SPAM]" in text:
+        # 3. Deterministic Safety Net: if user asked for a house/rental & LLM didn't fetch listings yet, search live catalog directly!
+        extracted = _extract_rental_filters(cleaned)
+        if not found_listings and extracted["is_rental"]:
+            # Try matching area from user text against ToLet24 API directly
+            api_direct = self._tolet.search_listings(
+                area=cleaned[:80],
+                q=cleaned[:80],
+                max_rent=extracted["max_rent"],
+                bedroom=extracted["bedroom"],
+                tenant_type=extracted["tenant_type"],
+                gender=extracted["gender"],
+                limit=max_show,
+                fetch_all=False,
+            )
+            direct_items = api_direct.get("listings") or []
+            if not direct_items:
+                # Fallback: match against known areas in our lifetime catalog
+                cat = self._tolet.fetch_lifetime_catalog()
+                low_msg = cleaned.lower()
+                matched_area = ""
+                for it in cat:
+                    a = str(it.get("area") or "").strip()
+                    if a and len(a) >= 3 and a.lower() in low_msg:
+                        matched_area = a
+                        break
+                if matched_area or extracted["max_rent"] or extracted["tenant_type"] or extracted["bedroom"]:
+                    flt = self._tolet.filter_lifetime_listings(
+                        area=matched_area,
+                        max_rent=extracted["max_rent"],
+                        bedroom=extracted["bedroom"],
+                        tenant_type=extracted["tenant_type"],
+                        gender=extracted["gender"],
+                    )
+                    direct_items = (flt.get("listings") or [])[:max_show]
+            found_listings.extend(direct_items[:max_show])
+
+        # 4. Guarantee clickable https://tolet24.com/tolet/<id> links are ALWAYS present in the reply!
+        is_english = bool(re.match(r"^[A-Za-z0-9\s.,?!'\-]+$", cleaned)) and not any(
+            w in cleaned.lower() for w in ("basa", "vara", "bhara", "lagbe", "kothay", "taka", "ami", "bhai")
+        )
+        if found_listings and "tolet24.com/tolet/" not in text and "tolet24.test/tolet/" not in text:
+            links_block = _format_listing_links_block(found_listings, max_items=max_show, is_english=is_english)
+            text = (text + "\n\n" + links_block).strip() if text else links_block
+
+        if not text:
             return {"should_reply": False, "reply_text": "", "tools_called": tools_called}
 
         safe_reply = _strip_pii_text(text)
@@ -607,4 +772,5 @@ class ToLet24FacebookAssistant:
             "should_reply": True,
             "reply_text": safe_reply,
             "tools_called": tools_called,
+            "listings_sent": len(found_listings[:max_show]),
         }

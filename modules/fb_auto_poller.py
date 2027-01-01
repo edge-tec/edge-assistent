@@ -31,7 +31,7 @@ class FacebookAutoPoller:
         """Run one poll cycle for both Page comments and Messenger DMs."""
         page_id = (self.settings.fb_page_id or "").strip()
         token = (self.settings.fb_page_access_token or "").strip()
-        if not page_id or not token or not self.settings.gemini_api_key:
+        if not page_id or not token:
             return {"comments_replied": 0, "dms_replied": 0, "skipped": 0}
 
         stats = {"comments_replied": 0, "dms_replied": 0, "skipped": 0}

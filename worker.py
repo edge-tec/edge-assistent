@@ -53,7 +53,6 @@ def watch_facebook_community(ops):
                 current.db_path.resolve() == ops.path.resolve()
                 and current.fb_page_id
                 and current.fb_page_access_token
-                and current.gemini_api_key
             ):
                 FacebookAutoPoller(current).poll_once()
         except Exception as exc:
