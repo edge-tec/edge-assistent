@@ -54,10 +54,12 @@ def watch_facebook_community(ops):
                 and current.fb_page_id
                 and current.fb_page_access_token
             ):
-                FacebookAutoPoller(current).poll_once()
+                stats = FacebookAutoPoller(current).poll_once()
+                if stats.get("comments_replied") or stats.get("dms_replied"):
+                    logging.info("FB 24/7 Auto-Poller cycle: %s", stats)
         except Exception as exc:
             logging.warning("Facebook auto-poller cycle error (%s)", type(exc).__name__)
-        time.sleep(45)
+        time.sleep(15)
 
 
 def main():

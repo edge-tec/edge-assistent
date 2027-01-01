@@ -162,10 +162,10 @@ def process_facebook_event(
         )
         return {"status": "filtered_spam", "external_id": external_id, "suggestion_id": suggestion_id}
 
-    # Anti-spam delay: 30-60s for comments, 10-25s for DMs (bypassed in DRY_RUN)
+    # Instant-feel micro-jitter (1-3s for DMs, 2-5s for comments; bypassed in DRY_RUN)
     if not active_cfg.dry_run and respect_delay:
-        delay = random.uniform(10.0, 25.0) if interaction_type == "dm" else random.uniform(30.0, 60.0)
-        logger.info("Anti-spam delay %.1fs before replying to FB %s (%s)...", delay, interaction_type, external_id)
+        delay = random.uniform(1.0, 3.0) if interaction_type == "dm" else random.uniform(2.0, 5.0)
+        logger.info("Short natural delay %.1fs before replying to FB %s (%s)...", delay, interaction_type, external_id)
         time.sleep(delay)
 
     posted = False
