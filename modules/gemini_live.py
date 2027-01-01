@@ -161,8 +161,9 @@ async def run_live_websocket(
 
     from modules.ai_failover import configured_failover_providers
     has_failover = bool(configured_failover_providers(settings))
+    live_gemini_key = settings.active_gemini_key(LIVE_MODEL) if hasattr(settings, "active_gemini_key") else settings.gemini_api_key.strip()
 
-    if not settings.gemini_api_key.strip():
+    if not live_gemini_key:
         if has_failover:
             await websocket.send_json({"type": "switch_to_handsfree", "reason": "GEMINI_API_KEY নেই — স্বয়ংক্রিয়ভাবে Hands-Free মোডে সুইচ হচ্ছে..."})
             await websocket.close(code=1000)
@@ -171,9 +172,9 @@ async def run_live_websocket(
             await websocket.close(code=1011)
         return
 
-    # If user selected a non-Gemini primary AI (Groq / In-House Ollama / Grok) or Gemini is rate-limited, switch smoothly to Hands-Free Voice!
+    # If user selected a non-Gemini primary AI (Groq / In-House Ollama / Grok) or ALL Gemini keys are rate-limited, switch smoothly to Hands-Free Voice!
     primary = getattr(settings, "ai_primary_provider", "gemini") or "gemini"
-    gem_wait = gemini_limits.remaining(settings.gemini_api_key, settings.gemini_model, path=settings.db_path)
+    gem_wait = gemini_limits.remaining(live_gemini_key, LIVE_MODEL, path=settings.db_path)
     if has_failover and (primary != "gemini" or gem_wait > 0):
         reason = (
             f"Primary AI ({primary}) চালু আছে — স্বয়ংক্রিয়ভাবে Hands-Free ভয়েসে সুইচ হচ্ছে..."
@@ -199,10 +200,10 @@ async def run_live_websocket(
     system_instruction = f"{agent.system_prompt()}{LIVE_CALL_ADDENDUM}\n\n{snapshot}{hist_block}"
     tool_declarations = build_live_tool_declarations(agent.tools)
 
-    client = genai.Client(api_key=settings.gemini_api_key.strip(), http_options={"api_version": "v1beta","retry_options":{"attempts":1}})
+    client = genai.Client(api_key=live_gemini_key, http_options={"api_version": "v1beta","retry_options":{"attempts":1}})
 
     try:
-        await asyncio.to_thread(gemini_limits.admit,settings.gemini_api_key,LIVE_MODEL,settings.db_path)
+        await asyncio.to_thread(gemini_limits.admit,live_gemini_key,LIVE_MODEL,settings.db_path)
         interaction = await asyncio.to_thread(
             client.interactions.create,
             model=LIVE_MODEL,
@@ -219,7 +220,7 @@ async def run_live_websocket(
     except Exception as exc:
         if gemini_limits.category(exc)=="quota_429" and not isinstance(exc,gemini_limits.RateLimited):
             api_quota.route_event(settings.db_path,"quota_429","Live interaction")
-            exc = gemini_limits.note_limit(settings.gemini_api_key,LIVE_MODEL,getattr(exc,"response",None),getattr(exc,"details",None) or str(exc),settings.db_path)
+            exc = gemini_limits.note_limit(live_gemini_key,LIVE_MODEL,getattr(exc,"response",None),getattr(exc,"details",None) or str(exc),settings.db_path)
         logger.warning("Failed to create Gemini Live 1 interaction: %s", gemini_limits.category(exc))
         message = "Gemini Live সংযোগ তৈরি করা যায়নি।"
         if isinstance(exc,(api_quota.BudgetExceeded,gemini_limits.RateLimited)):

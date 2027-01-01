@@ -1068,6 +1068,16 @@ if active_page == "ai_engines":
             format_func=lambda k: _prov_labels.get(k, k),
         )
         st.divider()
+        _gem_count = len(settings.all_gemini_keys())
+        st.markdown(f"#### 🔑 Multi-Key Gemini Auto-Rotation (বর্তমানে সক্রিয়: {_gem_count}টি Key)")
+        st.caption("১টির রেট লিমিট (429) শেষ হলেই স্বয়ংক্রিয়ভাবে পরের Gemini Key-তে সুইচ করবে। কমা (,) দিয়ে আলাদা করে একাধিক ব্যাকআপ Key বসান।")
+        ae_gemini_keys = st.text_input(
+            "Backup Gemini API Keys (কমা দিয়ে একাধিক Key দিন)",
+            value=settings.gemini_api_keys,
+            type="password",
+            placeholder="AIzaSyKey2,AIzaSyKey3,AIzaSyKey4",
+        )
+        st.divider()
         st.markdown("#### 🏠 In-House Local AI — Ollama (জিরো রেট লিমিট, সম্পূর্ণ ফ্রি)")
         ih1, ih2, ih3 = st.columns([1.2, 1.4, 1.2])
         with ih1:
@@ -1095,6 +1105,7 @@ if active_page == "ai_engines":
         if st.form_submit_button("💾 Save AI Engine Settings", type="primary", width="stretch"):
             save_env_settings({
                 "AI_PRIMARY_PROVIDER": ae_primary,
+                "GEMINI_API_KEYS": ",".join(k.strip() for k in ae_gemini_keys.replace("\n", ",").split(",") if k.strip()),
                 "INHOUSE_LLM_ENABLED": "true" if ae_inhouse_on else "false",
                 "INHOUSE_LLM_URL": ae_inhouse_url.strip().rstrip("/") or "http://127.0.0.1:11434/v1",
                 "INHOUSE_LLM_MODEL": ae_inhouse_model.strip() or "qwen2.5:7b",
@@ -1151,6 +1162,12 @@ if active_page == "settings":
         s1, s2 = st.columns(2)
         with s1:
             f_gemini_key = st.text_input("Gemini API Key *", value=settings.gemini_api_key, type="password")
+            f_gemini_keys = st.text_input(
+                "Backup Gemini API Keys (Auto-Rotation, কমা দিয়ে একাধিক দিন)",
+                value=settings.gemini_api_keys,
+                type="password",
+                placeholder="AIzaSyKey2,AIzaSyKey3",
+            )
             model_opts = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.6-flash", "gemini-3.7-flash", "gemini-3.8-flash"]
             m_idx = model_opts.index(settings.gemini_model) if settings.gemini_model in model_opts else 0
             f_gemini_model = st.selectbox("Gemini Model", options=model_opts, index=m_idx)
@@ -1357,6 +1374,7 @@ if active_page == "settings":
                 "VOICE_FALLBACK_STT": fallback_stt,
                 "DRY_RUN": str(dry_mode or not ready).lower(),
                 "GEMINI_API_KEY": f_gemini_key,
+                "GEMINI_API_KEYS": ",".join(k.strip() for k in f_gemini_keys.replace("\n", ",").split(",") if k.strip()),
                 "GEMINI_MODEL": f_gemini_model,
                 "AI_PRIMARY_PROVIDER": f_primary_ai,
                 "GROK_API_KEY": f_grok_key.strip(),

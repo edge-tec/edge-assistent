@@ -57,8 +57,9 @@ class Settings:
     trend_region: str = field(default_factory=lambda: os.getenv("TREND_REGION", "US").upper())
     tts_voice: str = field(default_factory=lambda: os.getenv("TTS_VOICE", "en-US-AndrewNeural"))
 
-    # Gemini AI Brain
+    # Gemini AI Brain (Single primary key + optional comma/newline-separated backup keys for auto-rotation)
     gemini_api_key: str = field(default_factory=lambda: os.getenv("GEMINI_API_KEY", "").strip())
+    gemini_api_keys: str = field(default_factory=lambda: os.getenv("GEMINI_API_KEYS", "").strip())
     gemini_model: str = field(default_factory=lambda: os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip())
 
     # Multi-Provider AI Failover (xAI Grok + Free Open APIs + Zero-Rate-Limit In-House Ollama)
@@ -170,6 +171,42 @@ class Settings:
                                             for p in profiles) if isinstance(profiles, list) else False
             except (OSError, ValueError):
                 self.use_cloned_voice = False
+
+    def all_gemini_keys(self) -> list[str]:
+        """Return deduplicated ordered list of primary + backup Gemini API keys for auto-rotation."""
+        import re
+        raw_parts = [self.gemini_api_key, self.gemini_api_keys]
+        keys: list[str] = []
+        seen: set[str] = set()
+        for blob in raw_parts:
+            if not blob:
+                continue
+            for item in re.split(r"[\s,;]+", blob.strip()):
+                k = item.strip()
+                if k and k not in seen:
+                    seen.add(k)
+                    keys.append(k)
+        return keys
+
+    def active_gemini_key(self, model: str = "") -> str:
+        """Pick the first Gemini key not currently in cooldown (or the one with shortest cooldown)."""
+        keys = self.all_gemini_keys()
+        if not keys:
+            return ""
+        if len(keys) == 1:
+            return keys[0]
+        from modules import gemini_limits
+        target_model = (model or self.gemini_model or "gemini-3.5-flash-lite").strip()
+        best_key = keys[0]
+        best_wait: int | None = None
+        for k in keys:
+            wait = gemini_limits.remaining(k, target_model, path=self.db_path)
+            if wait == 0:
+                return k
+            if best_wait is None or wait < best_wait:
+                best_wait = wait
+                best_key = k
+        return best_key
 
     def live_ready(self):
         from modules import access, owner_voice

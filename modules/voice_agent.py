@@ -746,66 +746,85 @@ class BanglaVoiceAgent:
             transient_failures = 0
             quota_failures = 0
             blocked = None
-            for model_name in (models if self._client else []):
-                buffer = ""
-                started = False
-                try:
-                    config = types.GenerateContentConfig(
-                        system_instruction=self.system_prompt(),
-                        temperature=0.2,
-                        max_output_tokens=720 if deep_query else 520,
-                        tools=tools_for_turn,
-                        thinking_config=self._thinking_config(model_name, deep=deep_query),
-                    )
-                    stream = measured(self._client.models.generate_content_stream, _key=self.settings.gemini_api_key,
-                                      _db_path=self.settings.db_path, _route="fallback" if model_name!=models[0] else "",
-                                      model=model_name,contents=contents,config=config)
-                    for part in stream:
-                        buffer += getattr(part,"text",None) or ""
-                        while True:
-                            match = re.search(r"[।?!\n]|[.]\s", buffer)
-                            if not match and len(buffer) < 260:
-                                break
-                            if match:
-                                end = match.end()
-                            else:
-                                comma = re.search(r"[,;:]\s", buffer[120:260])
-                                end = (120 + comma.end()) if comma else (buffer.rfind(" ", 0, 260) + 1)
-                            if not end:
-                                break
-                            sentence = _strip_markdown_for_speech(buffer[:end])
-                            buffer = buffer[end:]
-                            if sentence:
-                                started = True
-                                yield sentence
-                    tail = _strip_markdown_for_speech(buffer)
-                    if tail:
-                        yield tail
-                        return
-                    if started:
-                        return
-                except Exception as exc:
-                    logger.warning("Assistant stream %s failed (%s)",model_name,type(exc).__name__)
-                    if started or self.tools.triggered_actions:
-                        break
-                    if isinstance(exc,(api_quota.BudgetExceeded,api_quota.BudgetUnavailable)):
-                        blocked=exc
-                        break
-                    if isinstance(exc, gemini_limits.RateLimited):
-                        quota_failures += 1
-                        if quota_failures >= 2:
+            gemini_keys = self.settings.all_gemini_keys() if hasattr(self.settings, "all_gemini_keys") else ([self.settings.gemini_api_key] if self.settings.gemini_api_key else [])
+            if not self._client:
+                gemini_keys = []
+            elif not gemini_keys:
+                gemini_keys = [self.settings.gemini_api_key or ""]
+            for key_idx, active_key in enumerate(gemini_keys):
+                if started_reply or self.tools.triggered_actions or blocked is not None:
+                    break
+                active_client = (
+                    self._client
+                    if key_idx == 0
+                    else genai.Client(api_key=active_key, http_options={"retry_options": {"attempts": 1}, "timeout": 25_000})
+                )
+                has_next_key = (key_idx + 1) < len(gemini_keys)
+                key_quota_failures = 0
+                for model_name in models:
+                    buffer = ""
+                    started = False
+                    try:
+                        config = types.GenerateContentConfig(
+                            system_instruction=self.system_prompt(),
+                            temperature=0.2,
+                            max_output_tokens=720 if deep_query else 520,
+                            tools=tools_for_turn,
+                            thinking_config=self._thinking_config(model_name, deep=deep_query),
+                        )
+                        stream = measured(active_client.models.generate_content_stream, _key=active_key,
+                                          _db_path=self.settings.db_path, _route="fallback" if (model_name!=models[0] or key_idx>0) else "",
+                                          model=model_name,contents=contents,config=config)
+                        for part in stream:
+                            buffer += getattr(part,"text",None) or ""
+                            while True:
+                                match = re.search(r"[।?!\n]|[.]\s", buffer)
+                                if not match and len(buffer) < 260:
+                                    break
+                                if match:
+                                    end = match.end()
+                                else:
+                                    comma = re.search(r"[,;:]\s", buffer[120:260])
+                                    end = (120 + comma.end()) if comma else (buffer.rfind(" ", 0, 260) + 1)
+                                if not end:
+                                    break
+                                sentence = _strip_markdown_for_speech(buffer[:end])
+                                buffer = buffer[end:]
+                                if sentence:
+                                    started = True
+                                    yield sentence
+                        tail = _strip_markdown_for_speech(buffer)
+                        if tail:
+                            yield tail
+                            return
+                        if started:
+                            return
+                    except Exception as exc:
+                        logger.warning("Assistant stream %s (key #%d) failed (%s)",model_name,key_idx+1,type(exc).__name__)
+                        if started or self.tools.triggered_actions:
                             break
-                        continue
-                    if gemini_limits.transient(exc):
-                        transient_failures += 1
-                        if transient_failures == 1 and quota_failures == 0:
+                        if isinstance(exc,(api_quota.BudgetExceeded,api_quota.BudgetUnavailable)):
+                            blocked=exc
+                            break
+                        if isinstance(exc, gemini_limits.RateLimited):
+                            quota_failures += 1
+                            key_quota_failures += 1
+                            if has_next_key:
+                                logger.info("Voice stream Gemini key #%d rate-limited; auto-rotating to key #%d", key_idx + 1, key_idx + 2)
+                                break
+                            if key_quota_failures >= 2:
+                                break
+                            continue
+                        if gemini_limits.transient(exc):
+                            transient_failures += 1
+                            if transient_failures == 1 and quota_failures == 0:
+                                continue
+                            break
+                        if gemini_limits.category(exc)=="http_404":
                             continue
                         break
-                    if gemini_limits.category(exc)=="http_404":
-                        continue
-                    break
-                if self.tools.triggered_actions:
-                    break
+                    if self.tools.triggered_actions:
+                        break
             if self.tools.triggered_actions or started_reply:
                 provider = "interrupted"
                 yield "সংযোগ বিচ্ছিন্ন হয়েছে। কোনো কাজ আবার পাঠানোর আগে তার অবস্থা দেখে নিন।"
