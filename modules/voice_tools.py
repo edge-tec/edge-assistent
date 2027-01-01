@@ -167,6 +167,14 @@ class VoiceToolRegistry:
         return {
             "mode": "dry_run" if self.settings.dry_run else "live",
             "health": ops.health(),
+            "facebook_auto_reply": {
+                "poller_24_7_ready": bool(self.settings.fb_page_id and self.settings.fb_page_access_token),
+                "poll_interval_sec": 15,
+                "webhook_url": (self.settings.public_base_url or "https://assistent.edgetec.org").rstrip("/") + "/webhook",
+                "tolet24_assistant_enabled": bool(self.settings.tolet24_fb_assistant),
+                "live_sending_active": bool(self.settings.fb_page_id and self.settings.fb_page_access_token and not self.settings.dry_run),
+                "dry_run_blocking": bool(self.settings.dry_run),
+            },
             "video_job_running": len(running_jobs) > 0,
             "running_jobs": running_jobs,
             "last_log_entry": last_activity,
@@ -765,6 +773,14 @@ class VoiceToolRegistry:
             "freesound": bool(cfg.freesound_api_key),
             "wikimedia_commons": bool(cfg.enable_wikimedia_commons),
             "openverse": bool(cfg.enable_openverse),
+        }
+        results["facebook_auto_reply"] = {
+            "poller_24_7_ready": bool(cfg.fb_page_id and cfg.fb_page_access_token),
+            "poll_interval_sec": 15,
+            "webhook_url": (cfg.public_base_url or "https://assistent.edgetec.org").rstrip("/") + "/webhook",
+            "tolet24_assistant_enabled": bool(cfg.tolet24_fb_assistant),
+            "live_sending_active": bool(cfg.fb_page_id and cfg.fb_page_access_token and not cfg.dry_run),
+            "dry_run_blocking": bool(cfg.dry_run),
         }
         results["app_domain"] = cfg.public_base_url or "https://assistent.edgetec.org"
         return results
