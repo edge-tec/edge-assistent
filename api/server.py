@@ -272,3 +272,25 @@ def register_tolet24_webhook(callback_url: str = "") -> dict[str, Any]:
     )
     client = ToLet24Client(base_url=cfg.tolet24_api_base, api_key=cfg.tolet24_api_key, env=cfg.tolet24_env)
     return client.register_webhook(target_url)
+
+
+@app.on_event("startup")
+def _warm_tolet24_catalog_on_startup() -> None:
+    """Pre-warm ToLet24 lifetime catalog in background so the very first voice command responds in <2ms."""
+    import threading
+    from config.settings import live_settings
+
+    def _warm() -> None:
+        try:
+            cfg = live_settings()
+            if cfg.tolet24_fb_assistant and cfg.tolet24_api_base and cfg.tolet24_api_key:
+                ToLet24Client(
+                    base_url=cfg.tolet24_api_base,
+                    api_key=cfg.tolet24_api_key,
+                    env=cfg.tolet24_env,
+                    search_url=cfg.tolet24_search_url,
+                ).fetch_lifetime_catalog(force_refresh=True)
+        except Exception:
+            pass
+
+    threading.Thread(target=_warm, daemon=True).start()

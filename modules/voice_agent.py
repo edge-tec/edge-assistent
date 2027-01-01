@@ -738,9 +738,6 @@ class BanglaVoiceAgent:
                                 break
                             if match:
                                 end = match.end()
-                                # Avoid choppy tiny fragments (<16 chars) unless it's a complete greeting
-                                if end < 16 and len(buffer) < 60:
-                                    break
                             else:
                                 comma = re.search(r"[,;:]\s", buffer[120:260])
                                 end = (120 + comma.end()) if comma else (buffer.rfind(" ", 0, 260) + 1)

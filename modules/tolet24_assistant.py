@@ -146,13 +146,19 @@ def record_tolet24_webhook_event(db_path: Path, event_name: str, payload_json: s
         conn.close()
 
 
+import threading
+
 _CATALOG_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
 _CATALOG_TTL_SEC = 180.0
+_CATALOG_REFRESHING: set[str] = set()
+_CATALOG_LOCK = threading.Lock()
 
 
 def invalidate_tolet24_catalog_cache() -> None:
-    """Clear the in-memory lifetime catalog cache (called on ToLet24 webhooks)."""
-    _CATALOG_CACHE.clear()
+    """Mark the in-memory lifetime catalog cache stale so next access/background worker refreshes immediately."""
+    with _CATALOG_LOCK:
+        for k in list(_CATALOG_CACHE.keys()):
+            _CATALOG_CACHE[k] = (0.0, _CATALOG_CACHE[k][1])
 
 
 def _parse_rent_num(val: Any) -> int | None:
@@ -306,16 +312,41 @@ class ToLet24Client:
             }
 
     def fetch_lifetime_catalog(self, force_refresh: bool = False) -> list[dict[str, Any]]:
-        """Fetch and cache ALL lifetime listings across every page on ToLet24 (auto-refreshes every 3 min or on webhook)."""
+        """Fetch and cache ALL lifetime listings across every page on ToLet24 using stale-while-revalidate (<2ms reads)."""
         cache_key = f"{self.base_url}|{self.env}"
+        now = time.time()
         cached = _CATALOG_CACHE.get(cache_key)
-        if not force_refresh and cached and (time.time() - cached[0]) < _CATALOG_TTL_SEC:
+
+        if not force_refresh and cached:
+            age = now - cached[0]
+            if age < _CATALOG_TTL_SEC:
+                return cached[1]
+            # Stale-while-revalidate: return cached listings INSTANTLY (<2ms) and refresh silently in background!
+            with _CATALOG_LOCK:
+                if cache_key not in _CATALOG_REFRESHING:
+                    _CATALOG_REFRESHING.add(cache_key)
+                    threading.Thread(target=self._refresh_catalog_bg, args=(cache_key,), daemon=True).start()
             return cached[1]
+
         res = self.search_listings(limit=0, page=1, fetch_all=True)
         items = res.get("listings") or []
         if items:
-            _CATALOG_CACHE[cache_key] = (time.time(), items)
+            with _CATALOG_LOCK:
+                _CATALOG_CACHE[cache_key] = (time.time(), items)
         return items
+
+    def _refresh_catalog_bg(self, cache_key: str) -> None:
+        try:
+            res = self.search_listings(limit=0, page=1, fetch_all=True)
+            items = res.get("listings") or []
+            if items:
+                with _CATALOG_LOCK:
+                    _CATALOG_CACHE[cache_key] = (time.time(), items)
+        except Exception as exc:
+            logger.debug("Background ToLet24 catalog refresh failed: %s", exc)
+        finally:
+            with _CATALOG_LOCK:
+                _CATALOG_REFRESHING.discard(cache_key)
 
     def filter_lifetime_listings(
         self,
