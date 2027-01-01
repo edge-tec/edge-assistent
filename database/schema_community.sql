@@ -28,3 +28,16 @@ CREATE TABLE IF NOT EXISTS viewer_suggestions (
 
 CREATE INDEX IF NOT EXISTS idx_comm_suggestions_pending
     ON viewer_suggestions(status, priority_score DESC, created_at DESC);
+
+-- Processing leases can expire. A dispatch with unknown outcome must never be replayed.
+CREATE TABLE IF NOT EXISTS fb_reply_claims (
+    external_id TEXT PRIMARY KEY,
+    owner TEXT NOT NULL,
+    phase TEXT NOT NULL CHECK(phase IN ('preparing','dispatching','review')),
+    updated INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS fb_poll_progress (
+    edge TEXT PRIMARY KEY,
+    cursor TEXT NOT NULL
+);

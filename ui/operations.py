@@ -49,6 +49,16 @@ def monitor(ops):
         st.caption("Latest verified backup · "+datetime.fromtimestamp(stamp).isoformat(timespec="seconds"))
     if health["queue"].get("review"):
         st.warning("Check held videos in Video Calendar and verify the destination before resubmitting.")
+    with ops.db() as conn:
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='fb_reply_claims'").fetchone():
+            held = conn.execute("""SELECT external_id,updated FROM fb_reply_claims
+                WHERE phase='review' OR (phase='dispatching' AND updated<?)
+                ORDER BY updated DESC LIMIT 50""", (int(time.time())-120,)).fetchall()
+            if held:
+                st.warning("Facebook রিপ্লাই পৌঁছেছে কি না নিশ্চিত হওয়া যায়নি। আবার পাঠানোর আগে পেজে যাচাই করুন।")
+                with st.expander("Facebook delivery review · latest 50"):
+                    st.dataframe([{"Event ID": row[0], "Server time": datetime.fromtimestamp(row[1]).isoformat()}
+                                  for row in held], hide_index=True, width="stretch")
     st.write("Queue",health["queue"])
     rows = ops.jobs()
     if rows:

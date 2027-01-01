@@ -136,7 +136,7 @@ def configured_failover_providers(cfg: Settings) -> list[ProviderSpec]:
 
 def _notify_telegram_switch(cfg: Settings, from_provider: str, to_provider: str, reason: str) -> None:
     """Send a brief non-blocking Telegram notice when AI automatically fails over."""
-    if not cfg.telegram_bot_token or not cfg.telegram_chat_id:
+    if cfg.dry_run or not cfg.telegram_bot_token or not cfg.telegram_chat_id:
         return
     try:
         msg = (
@@ -215,6 +215,21 @@ class MultiProviderFailoverEngine:
         }
         selected_schemas = [s for s in tool_schemas if s["function"]["name"] in core_names] or tool_schemas[:12]
 
+        # Keep this journal local to one turn. Record before invoking any tool:
+        # an exception may occur after its external side effect has committed.
+        journal = {}
+
+        def guarded(name, fn):
+            def invoke(**kwargs):
+                key = (name, json.dumps(kwargs, sort_keys=True, ensure_ascii=False))
+                if key not in journal:
+                    journal[key] = {"error": "Unconfirmed action. Do not retry."}
+                    journal[key] = fn(**kwargs)
+                return journal[key]
+            return invoke
+
+        allowed = {s["function"]["name"] for s in selected_schemas}
+        tool_map = {k: guarded(k, fn) for k, fn in tool_map.items() if k in allowed}
         for spec in providers:
             try:
                 reply = self._call_provider(spec, system_instruction, user_text, selected_schemas, tool_map, history=history)
@@ -229,8 +244,10 @@ class MultiProviderFailoverEngine:
                         return prefix + reply, spec.label
                     return reply, spec.label
             except Exception as exc:
-                logger.warning("Failover provider %s failed: %s", spec.label, exc)
-                continue
+                logger.warning("Failover provider %s failed: %s", spec.label, type(exc).__name__)
+            if journal:
+                # A non-empty result also stops the outer voice router switching to Gemini.
+                return ("কাজের পর উত্তর পাওয়া যায়নি। আবার পাঠানোর আগে কাজের অবস্থা দেখুন।", spec.label)
         return None
 
     def _call_provider(
@@ -339,9 +356,9 @@ class MultiProviderFailoverEngine:
                     raw_args = fn_info.get("arguments") or "{}"
                     try:
                         args = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
-                    except Exception:
-                        args = {}
-                    fn = tool_map.get(fname)
+                    except (TypeError, ValueError):
+                        args = None
+                    fn = tool_map.get(fname) if isinstance(args, dict) else None
                     if fn:
                         try:
                             res = fn(**args)

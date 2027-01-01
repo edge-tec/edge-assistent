@@ -1287,7 +1287,8 @@ if active_page == "settings":
         with s6:
             f_fb_page = st.text_input("Facebook Page ID", value=settings.fb_page_id)
             f_fb_token = st.text_input("Facebook Page Access Token", value=settings.fb_page_access_token, type="password")
-            f_meta_verify = st.text_input("Meta Webhook Verify Token", value=settings.meta_webhook_verify_token)
+            f_meta_verify = st.text_input("Meta Webhook Verify Token", value=settings.meta_webhook_verify_token,
+                type="password", help="Meta Developers-এ /webhook যাচাই করতে একই টোকেন ব্যবহার করুন।")
             f_meta_secret = st.text_input("Meta App Secret (Optional)", value=settings.meta_app_secret, type="password")
 
         st.markdown("##### ToLet24 Facebook Page Assistant (Edge API v1 — Real-Time Rental Search)")
@@ -1423,7 +1424,7 @@ if active_page == "settings":
                 "WHATSAPP_ACCESS_TOKEN": f_wa_token,
                 "WHATSAPP_BROADCAST_TO": f_wa_broadcast.strip(),
                 "WHATSAPP_VERIFY_TOKEN": f_wa_verify,
-                "META_WEBHOOK_VERIFY_TOKEN": f_meta_verify,
+                "META_WEBHOOK_VERIFY_TOKEN": f_meta_verify.strip() or settings.meta_webhook_verify_token,
                 "META_APP_SECRET": f_meta_secret,
                 "TELEGRAM_BOT_TOKEN": f_tg_token,
                 "TELEGRAM_CHAT_ID": f_tg_chat,

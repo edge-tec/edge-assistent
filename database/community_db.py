@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import sqlite3
+import uuid
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
@@ -36,6 +38,39 @@ class CommunityDB:
         sql = self._schema_path.read_text(encoding="utf-8")
         with self.connect() as conn:
             conn.executescript(sql)
+
+    def claim_fb_reply(self, event: str) -> str | None:
+        """Coordinate webhook and poller across processes sharing this SQLite file."""
+        owner = uuid.uuid4().hex
+        now = int(time.time())
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if conn.execute("SELECT 1 FROM interaction_logs WHERE external_id=?", (event,)).fetchone():
+                return None
+            claimed = conn.execute("""
+                INSERT INTO fb_reply_claims VALUES (?, ?, 'preparing', ?)
+                ON CONFLICT(external_id) DO UPDATE SET owner=excluded.owner, updated=excluded.updated
+                WHERE phase='preparing' AND updated < ?
+            """, (event, owner, now, now - 600)).rowcount
+            return owner if claimed else None
+
+    def begin_fb_dispatch(self, event: str, owner: str) -> bool:
+        with self.connect() as conn:
+            return bool(conn.execute("""
+                UPDATE fb_reply_claims SET phase='dispatching',updated=?
+                WHERE external_id=? AND owner=? AND phase='preparing'
+                AND NOT EXISTS (SELECT 1 FROM interaction_logs WHERE external_id=?)
+            """, (int(time.time()), event, owner, event)).rowcount)
+
+    def finish_fb_reply(self, event: str, owner: str, rejected: bool = False) -> None:
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("""DELETE FROM fb_reply_claims WHERE external_id=? AND owner=?
+                AND (phase='preparing' OR ? OR EXISTS
+                     (SELECT 1 FROM interaction_logs WHERE external_id=?))""",
+                         (event, owner, rejected, event))
+            conn.execute("""UPDATE fb_reply_claims SET phase='review'
+                WHERE external_id=? AND owner=? AND phase='dispatching'""", (event, owner))
 
     def is_already_replied(self, external_id: str) -> bool:
         """Return True if we have already logged a reply for this comment/DM external_id."""

@@ -37,37 +37,41 @@ def _verify_meta_signature(raw_body: bytes, sig_header: str | None, cfg: Setting
         raise HTTPException(status_code=403, detail="Invalid Meta webhook signature.")
 
 
-def _post_fb_comment_reply(comment_id: str, reply_text: str, token: str) -> bool:
+def _post_fb_comment_reply(comment_id: str, reply_text: str, token: str) -> bool | None:
     try:
         resp = requests.post(
             f"https://graph.facebook.com/v21.0/{comment_id}/comments",
             data={"message": reply_text, "access_token": token},
-            timeout=15,
+            timeout=15, allow_redirects=False,
         )
-        resp.raise_for_status()
-        return True
+        if 400 <= resp.status_code < 500 and resp.status_code != 408:
+            return False
+        if 200 <= resp.status_code < 300 and resp.json().get("id"):
+            return True
     except Exception as exc:
-        logger.warning("Failed posting FB comment reply (%s): %s", comment_id, exc)
-        return False
+        logger.warning("Facebook delivery unconfirmed (%s)", type(exc).__name__)
+    return None
 
 
-def _post_fb_dm_reply(page_id: str, recipient_psid: str, reply_text: str, token: str) -> bool:
+def _post_fb_dm_reply(page_id: str, recipient_psid: str, reply_text: str, token: str) -> bool | None:
     try:
         resp = requests.post(
             f"https://graph.facebook.com/v21.0/{page_id}/messages",
-            params={"access_token": token},
+            headers={"Authorization": f"Bearer {token}"},
             json={
                 "messaging_type": "RESPONSE",
                 "recipient": {"id": recipient_psid},
                 "message": {"text": reply_text},
             },
-            timeout=15,
+            timeout=15, allow_redirects=False,
         )
-        resp.raise_for_status()
-        return True
+        if 400 <= resp.status_code < 500 and resp.status_code != 408:
+            return False
+        if 200 <= resp.status_code < 300 and resp.json().get("message_id"):
+            return True
     except Exception as exc:
-        logger.warning("Failed sending FB DM reply (psid=%s): %s", recipient_psid, exc)
-        return False
+        logger.warning("Facebook delivery unconfirmed (%s)", type(exc).__name__)
+    return None
 
 
 def process_facebook_event(
@@ -83,10 +87,10 @@ def process_facebook_event(
 ) -> dict[str, Any]:
     """
     Core background processor for a single Facebook comment or Messenger DM:
-    1. Deduplicate via is_already_replied().
+    1. Reserve the event across webhook and poller processes.
     2. Analyze with AIResponder (spam filter + reply + Bengali suggestion extraction).
     3. Save suggestions with priority_score >= 6.
-    4. Wait randomized anti-spam delay (30-60s for comments, 10-25s for DMs).
+    4. Apply a short delay for live webhook replies.
     5. Post reply via Meta Graph API v21.0 (skipped when DRY_RUN=true) and log interaction.
     """
     active_cfg = cfg or settings
@@ -95,10 +99,21 @@ def process_facebook_event(
     if not external_id or not user_text.strip():
         return {"status": "ignored", "reason": "empty"}
 
-    if active_db.is_already_replied(external_id):
-        logger.info("Duplicate FB %s ignored (%s).", interaction_type, external_id)
-        return {"status": "skipped", "reason": "already_replied"}
+    owner = active_db.claim_fb_reply(external_id)
+    if not owner:
+        return {"status": "skipped", "reason": "already_replied_or_pending"}
+    rejected = False
+    try:
+        result = _handle_claimed_event(active_cfg, active_db, owner, interaction_type, external_id,
+                                       author, user_text, recipient_psid, responder, respect_delay)
+        rejected = result["status"] == "failed_post"
+        return result
+    finally:
+        active_db.finish_fb_reply(external_id, owner, rejected)
 
+
+def _handle_claimed_event(active_cfg, active_db, owner, interaction_type, external_id,
+                          author, user_text, recipient_psid, responder, respect_delay):
     if responder is None and active_cfg.tolet24_fb_assistant:
         t24 = ToLet24FacebookAssistant(
             api_key=active_cfg.gemini_api_key,
@@ -170,7 +185,9 @@ def process_facebook_event(
 
     posted = False
     if active_cfg.dry_run:
-        logger.info("[DRY_RUN] FB %s reply (%s): %s", interaction_type, external_id, analysis.reply_text)
+        logger.info("[DRY_RUN] FB %s reply suppressed", interaction_type)
+    elif not active_db.begin_fb_dispatch(external_id, owner):
+        return {"status": "skipped", "reason": "claim_lost"}
     elif interaction_type == "comment":
         posted = _post_fb_comment_reply(external_id, analysis.reply_text, active_cfg.fb_page_access_token)
     elif interaction_type == "dm" and recipient_psid:
@@ -178,6 +195,8 @@ def process_facebook_event(
             active_cfg.fb_page_id, recipient_psid, analysis.reply_text, active_cfg.fb_page_access_token
         )
 
+    if posted is None:
+        return {"status":"review", "external_id":external_id}
     if posted:
         active_db.log_interaction(
             platform="facebook",
@@ -231,6 +250,8 @@ async def receive_webhook(
 
     queued = 0
     for entry in payload.get("entry", []):
+        if settings.fb_page_id and entry.get("id") and str(entry["id"]) != settings.fb_page_id:
+            continue
         # 1. Page feed comments (verb == "add")
         for change in entry.get("changes", []):
             if change.get("field") != "feed":

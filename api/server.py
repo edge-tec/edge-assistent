@@ -7,7 +7,7 @@ from typing import Any
 
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, PlainTextResponse
 from modules.legal_pages import (
     render_data_deletion,
     render_privacy_policy,
@@ -156,7 +156,7 @@ def root_health() -> dict[str, Any]:
 
 
 # Meta Facebook Page & Messenger Webhooks
-app.add_api_route("/webhook", verify_webhook, methods=["GET"])
+app.add_api_route("/webhook", verify_webhook, methods=["GET"], response_class=PlainTextResponse)
 app.add_api_route("/webhook", receive_webhook, methods=["POST"])
 
 # Bidirectional Bangla Edge Assistant Voice API & Full-Screen Live UI

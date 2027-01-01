@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import os
+import secrets
 import signal
 import subprocess
 import sys
 import time
 from pathlib import Path
-from dotenv import load_dotenv
+from dotenv import load_dotenv, set_key
 
 ROOT = Path(__file__).resolve().parent
 
@@ -18,6 +19,17 @@ def _ensure_dirs() -> None:
         (ROOT / folder).mkdir(parents=True, exist_ok=True)
 
 
+def ensure_meta_verify_token(env_path: Path) -> None:
+    """Provision a persistent, independent verification token before starting children."""
+    if os.getenv("META_WEBHOOK_VERIFY_TOKEN", "").strip() not in ("", "change_me_verify_token"):
+        return
+    token = secrets.token_urlsafe(32)
+    saved, _, _ = set_key(str(env_path), "META_WEBHOOK_VERIFY_TOKEN", token, quote_mode="never")
+    if not saved:
+        raise RuntimeError("Could not save Meta webhook verification token")
+    os.environ["META_WEBHOOK_VERIFY_TOKEN"] = token
+
+
 def main() -> int:
     load_dotenv(ROOT / ".env")
     if os.getenv("LOCAL_SKIP_AUTH","").strip().lower() in ("1","true","yes"):
@@ -25,6 +37,7 @@ def main() -> int:
         return 1
     os.umask(0o077)
     _ensure_dirs()
+    ensure_meta_verify_token(ROOT / ".env")
 
     mode = os.getenv("APP_MODE", "all").strip().lower()
     dash_port = os.getenv("DASHBOARD_PORT", os.getenv("PORT", "8501"))

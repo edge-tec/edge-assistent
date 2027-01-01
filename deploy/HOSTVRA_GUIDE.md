@@ -73,3 +73,9 @@ Identify the active application directory, account, process manager and DB_PATH 
    ```
 3. Build the staged environment as the app account. Run tests against isolated data before attaching production data. Confirm LOCAL_SKIP_AUTH=false and the correct persistent storage paths. Start only one worker.
 4. Check /health, /_stcore/health and the worker heartbeat. Check /integrations/status returns 401 without credentials. If checks fail, stop the staged services, revert to the previous release and inspect pending deliveries before restarting. Never replay a restored queue without reviewing completed uploads.
+
+### Facebook delivery
+
+On startup, start_hostvra.py creates a random META_WEBHOOK_VERIFY_TOKEN in the project .env if the configured value is empty or the example placeholder. Existing configured values are retained. The server needs write access to the project configuration for initial setup. In the authenticated dashboard, open Settings and reveal Meta Webhook Verify Token privately. Enter the same value in Meta Developers for the public HTTPS callback ending in /webhook. Keep META_APP_SECRET separate for signed POST events. Avoid logging query strings for this callback in reverse proxy access logs.
+
+Keep API and worker on the same SQLite file. Polling checks recent inbound messages since the last Page response and comments in a rolling 24-hour window. Older feed and conversation pages rotate in batches using saved Graph cursors. Dry run disables polling and direct voice sends. If Meta delivery is uncertain, System & Jobs lists the event for manual inspection. Check the Page or inbox before replying manually. Restarting the worker does not resend uncertain deliveries.

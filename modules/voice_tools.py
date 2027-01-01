@@ -1015,6 +1015,8 @@ class VoiceToolRegistry:
         """Post a direct reply to a Facebook Page comment by its comment_id."""
         import requests
         from database.community_db import CommunityDB
+        if self.settings.dry_run:
+            return {"ok": True, "status": "dry_run", "sent": False}
         self.triggered_actions.append(f"reply_to_facebook_comment({comment_id})")
         token = (self.settings.fb_page_access_token or "").strip()
         cid = (comment_id or "").strip()
@@ -1111,6 +1113,8 @@ class VoiceToolRegistry:
         """Send a direct Messenger DM reply to a user (recipient_psid) from the connected Facebook Page."""
         import requests
         from database.community_db import CommunityDB
+        if self.settings.dry_run:
+            return {"ok": True, "status": "dry_run", "sent": False}
         self.triggered_actions.append(f"reply_to_facebook_messenger_dm({recipient_psid})")
         page_id = (self.settings.fb_page_id or "").strip()
         token = (self.settings.fb_page_access_token or "").strip()
@@ -1121,13 +1125,13 @@ class VoiceToolRegistry:
         try:
             r = requests.post(
                 f"https://graph.facebook.com/v21.0/{page_id}/messages",
-                params={"access_token": token},
+                headers={"Authorization": f"Bearer {token}"},
                 json={
                     "messaging_type": "RESPONSE",
                     "recipient": {"id": psid},
                     "message": {"text": msg},
                 },
-                timeout=12,
+                timeout=12, allow_redirects=False,
             )
             data = r.json()
             if r.status_code != 200:
@@ -1137,20 +1141,24 @@ class VoiceToolRegistry:
                     "error": err,
                     "hint": "মেসেঞ্জার রিপ্লাই পাঠাতে Token-এ pages_messaging পারমিশন এবং গ্রাহকের শেষ মেসেজের ২৪ ঘণ্টার মধ্যে রিপ্লাই হতে হবে।",
                 }
+            if not data.get("message_id"):
+                return {"ok": False, "status": "review", "error": "Messenger delivery unconfirmed"}
             CommunityDB(self.settings.db_path).log_interaction(
                 platform="facebook",
                 interaction_type="dm",
-                external_id=str(data.get("message_id") or f"dm_{psid}_{int(time.time())}"),
+                external_id=str(data["message_id"]),
                 user_text=f"[Voice Assistant DM to {psid}]",
                 bot_reply=msg,
             )
             return {"ok": True, "status": "sent", "message_id": data.get("message_id", ""), "recipient_psid": psid}
         except Exception as exc:
-            return {"ok": False, "error": str(exc)[:180]}
+            return {"ok": False, "status": "review", "error": type(exc).__name__}
 
     def auto_reply_pending_facebook_comments_and_dms(self) -> dict[str, Any]:
         """Immediately scan and auto-reply to all pending Facebook Page comments and Messenger DMs using ToLet24 grounded AI."""
         from modules.fb_auto_poller import FacebookAutoPoller
+        if self.settings.dry_run:
+            return {"ok": True, "status": "dry_run", "sent": False}
         self.triggered_actions.append("auto_reply_pending_facebook_comments_and_dms()")
         stats = FacebookAutoPoller(self.settings).poll_once()
         return {"ok": True, **stats}

@@ -256,12 +256,15 @@ class ToLet24Client:
                 resp = requests.get(url, params=params, headers=self._headers(), timeout=self.timeout)
                 resp.raise_for_status()
                 payload = resp.json()
-                raw_items = (
-                    payload.get("listings")
-                    or payload.get("data")
-                    or payload.get("results")
-                    or (payload if isinstance(payload, list) else [])
-                )
+                if isinstance(payload, list):
+                    raw_items = payload
+                elif isinstance(payload, dict) and not payload.get("error") and payload.get("success") is not False:
+                    raw_items = next((payload[k] for k in ("listings", "data", "results")
+                                      if isinstance(payload.get(k), list)), None)
+                    if raw_items is None:
+                        raise ValueError("Unrecognized listing response")
+                else:
+                    raise ValueError("Listing request failed")
                 if isinstance(payload, dict) and total is None:
                     raw_total = (
                         payload.get("total")
