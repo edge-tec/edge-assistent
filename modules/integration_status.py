@@ -9,10 +9,36 @@ from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import quote
 
 import requests
-from modules import gemini_limits
+from modules import gemini_limits, api_quota
 
 _lock = threading.Lock()
 TTL = 60
+# Dashboard and API share the same live observations, including optional sources.
+SERVICES = {
+    "gemini_ai": ("Gemini · text generation","Configured model → alternate models"),
+    "youtube_data": ("YouTube Data · channel","Public channel lookup"),
+    "youtube_oauth": ("YouTube OAuth · channel","Sign in again if expired"),
+    "pixabay": ("Pixabay · video search","Pexels"),
+    "pexels": ("Pexels · video list","Pixabay"),
+    "facebook_page": ("Facebook · page","Page identity only"),
+    "instagram": ("Instagram · account","Account identity only"),
+    "whatsapp": ("WhatsApp · phone","Phone identity only"),
+    "telegram": ("Telegram · chat","Chat lookup only"),
+    "smtp_email": ("SMTP · configuration only","No email sent"),
+    "unsplash": ("Unsplash · photo search","Wikimedia"),
+    "wikimedia": ("Wikimedia · site info","Openverse"),
+    "openverse": ("Openverse · image search","Wikimedia"),
+    "freesound": ("Freesound · search","No download"),
+    "voice_tts": ("Bangla voice · manual preview","Cloned voice → Bangla Neural"),
+}
+DETAIL = {
+    "connected":"লাইভ যাচাই সফল", "missing":"সেটিংস অসম্পূর্ণ বা বন্ধ",
+    "quota_limited":"অ্যাপের অনুরোধসীমা পূর্ণ",
+    "rate_limited":"সাময়িক সীমা বা কোটা পূর্ণ", "access_denied":"অনুমতি পাওয়া যায়নি",
+    "unverified":"সাম্প্রতিক যাচাই নেই", "timeout":"নির্ধারিত সময়ে উত্তর আসেনি",
+    "network_error":"সংযোগ পাওয়া যায়নি", "invalid_response":"উত্তর যাচাই করা যায়নি",
+}
+
 
 
 def credentials(cfg):
@@ -21,6 +47,11 @@ def credentials(cfg):
     except (OSError, UnicodeError):
         oauth = ""
     return {
+        "unsplash": (cfg.unsplash_access_key,),
+        "wikimedia": (cfg.enable_wikimedia_commons,),
+        "openverse": (cfg.enable_openverse,),
+        "freesound": (cfg.freesound_api_key,),
+        "voice_tts": (True,),
         "gemini_ai": (cfg.gemini_api_key, cfg.gemini_model),
         "youtube_data": (cfg.youtube_api_key, cfg.youtube_channel_id),
         "youtube_oauth": (oauth, cfg.youtube_channel_id or "*"),
@@ -34,12 +65,18 @@ def credentials(cfg):
     }
 
 
-def _probe(name, values):
+def _identity(name,values):
+    if name=="gemini_ai":
+        return values
+    return json.dumps(values,sort_keys=True),"diagnostic:"+name
+
+
+def _probe(name, values, path=None):
     key, target = values[0], values[-1]
     options = {"timeout": (3, 6), "allow_redirects": False}
     try:
         if name == "gemini_ai":
-            gemini_limits.check(key, target)
+            gemini_limits.admit(key, target, path)
             model = quote(target.removeprefix("models/"), safe="")
             response = requests.post(
                 f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
@@ -58,6 +95,19 @@ def _probe(name, values):
                 params["id"] = target
                 options["headers"] = {"x-goog-api-key": key}
             response = requests.get("https://www.googleapis.com/youtube/v3/channels", params=params, **options)
+        elif name == "unsplash":
+            response = requests.get("https://api.unsplash.com/search/photos",
+                headers={"Authorization":"Client-ID "+key},params={"query":"nature","per_page":1},**options)
+        elif name == "wikimedia":
+            response = requests.get("https://commons.wikimedia.org/w/api.php",
+                headers={"User-Agent":"EdgeAssistantPro/1.0 (https://assistent.edgetec.org)"},
+                params={"action":"query","meta":"siteinfo","format":"json"},**options)
+        elif name == "openverse":
+            response = requests.get("https://api.openverse.org/v1/images/",
+                params={"q":"nature","page_size":1},**options)
+        elif name == "freesound":
+            response = requests.get("https://freesound.org/apiv2/search/text/",
+                headers={"Authorization":"Token "+key},params={"query":"ambient","page_size":1},**options)
         elif name == "pixabay":
             response = requests.get("https://pixabay.com/api/videos/", params={"key":key,"per_page":3}, **options)
         elif name == "pexels":
@@ -72,8 +122,9 @@ def _probe(name, values):
             return "unverified"
 
         if response.status_code == 429:
-            if name == "gemini_ai":
-                gemini_limits.note_limit(key, target, response, response.text)
+            gemini_limits.note_limit(*_identity(name,values),response,response.text,path)
+            if path:
+                api_quota.route_event(path,"quota_429","Health check",name)
             return "rate_limited"
         if response.status_code in (401, 403):
             return "access_denied"
@@ -87,6 +138,10 @@ def _probe(name, values):
             ok = any(p.get("text","").strip() and not p.get("thought") for p in parts)
         elif name.startswith("youtube_"):
             ok = any(row.get("id") and target in ("*",row["id"]) for row in data["items"])
+        elif name in ("unsplash","openverse","freesound"):
+            ok = isinstance(data.get("results"),list)
+        elif name=="wikimedia":
+            ok = bool(data.get("query",{}).get("general"))
         elif name in ("pexels","pixabay"):
             ok = isinstance(data.get("videos" if name=="pexels" else "hits"),list)
         elif name == "telegram":
@@ -94,9 +149,19 @@ def _probe(name, values):
         else:
             ok = data.get("id") == target
         return "connected" if ok else "unverified"
+    except api_quota.BudgetExceeded:
+        return "quota_limited"
+    except api_quota.BudgetUnavailable:
+        return "unverified"
     except gemini_limits.RateLimited:
         return "rate_limited"
-    except (requests.exceptions.JSONDecodeError, requests.Timeout, requests.RequestException, TypeError, KeyError, ValueError, IndexError, AttributeError):
+    except requests.Timeout:
+        return "timeout"
+    except requests.exceptions.JSONDecodeError:
+        return "invalid_response"
+    except requests.RequestException:
+        return "network_error"
+    except (TypeError, KeyError, ValueError, IndexError, AttributeError):
         return "unverified"
 
 
@@ -105,8 +170,13 @@ def integration_status(cfg, live=False):
     fingerprint = hashlib.sha256(json.dumps(values,sort_keys=True).encode()).hexdigest()
     states = {k: "unverified" if all(v) else "missing" for k,v in values.items()}
     checked = None
-    wait = gemini_limits.remaining(*values["gemini_ai"])
+    timings = {}
+    def waits():
+        return {name:seconds for name,value in values.items() if all(value)
+                and (seconds:=gemini_limits.remaining(*_identity(name,value),path=cfg.db_path))}
     with _lock:
+        paused=waits()
+        ready=[]
         if live:
             cfg.db_path.parent.mkdir(parents=True,exist_ok=True)
         if live or cfg.db_path.is_file():
@@ -115,21 +185,52 @@ def integration_status(cfg, live=False):
                     row = db.execute("SELECT checked,states FROM integration_checks WHERE fingerprint=?",
                                      (fingerprint,)).fetchone()
                     if row and 0 <= time.time()-row[0] < TTL:
-                        cached = json.loads(row[1])
-                        if cached.get("gemini_ai") != "rate_limited" or wait:
-                            checked, states = row[0], cached
-                if live and checked is None:
-                    names = [k for k,v in states.items() if v=="unverified" and k!="smtp_email"]
+                        try:
+                            cached=json.loads(row[1])
+                            if isinstance(cached,dict) and all(cached.get(k) in DETAIL for k in values):
+                                states={k:cached[k] for k in values}
+                                checked=row[0]
+                                if isinstance(cached.get("_ms"),dict):
+                                    timings={k:v for k,v in cached["_ms"].items() if type(v) is int and v>=0}
+                                for k in states:
+                                    if states[k] in ("rate_limited","quota_limited") and k not in paused:
+                                        ready.append(k)
+                                        states[k]="unverified"
+                                        timings.pop(k,None)
+                        except (ValueError,TypeError):
+                            pass
+                if live and (checked is None or ready):
+                    names=[k for k,v in states.items() if v=="unverified" and k not in paused
+                           and k not in ("smtp_email","voice_tts") and (checked is None or k in ready)]
+                    def timed(k):
+                        start = time.monotonic()
+                        try:
+                            state=_probe(k,values[k],cfg.db_path)
+                        except Exception:
+                            state="unverified"
+                        return k,state,round((time.monotonic()-start)*1000)
                     with ThreadPoolExecutor(max_workers=5) as pool:
-                        states.update(zip(names, pool.map(lambda k: _probe(k,values[k]), names)))
-                    checked = int(time.time())
+                        for key,state,ms in pool.map(timed,names):
+                            states[key], timings[key] = state,ms
+                    checked = checked if checked is not None else int(time.time())
+                    for name in paused:
+                        states[name]="rate_limited"
                     db.execute("""CREATE TABLE IF NOT EXISTS integration_checks
                         (id INTEGER PRIMARY KEY, fingerprint TEXT, checked INTEGER, states TEXT)""")
                     db.execute("INSERT OR REPLACE INTO integration_checks VALUES (1,?,?,?)",
-                               (fingerprint,checked,json.dumps(states)))
-    wait = gemini_limits.remaining(*values["gemini_ai"])
-    if wait:
-        states["gemini_ai"] = "rate_limited"
+                               (fingerprint,checked,json.dumps(dict(states,_ms=timings))))
+    paused=waits()
+    for name in paused:
+        states[name]="rate_limited"
+    try:
+        budget=api_quota.status(cfg.db_path)["retry_seconds"]
+    except api_quota.BudgetUnavailable:
+        budget=0
+        if all(values["gemini_ai"]):
+            states["gemini_ai"]="unverified"
+    if budget and all(values["gemini_ai"]):
+        states["gemini_ai"]="quota_limited"
+    wait=max(budget,paused.get("gemini_ai",0))
     for group, members in {"stock_media":("pixabay","pexels"),"youtube":("youtube_data","youtube_oauth")}.items():
         results = [states[k] for k in members]
         states[group] = "connected" if "connected" in results else (
@@ -138,4 +239,4 @@ def integration_status(cfg, live=False):
     return {"mode":"dry_run" if cfg.dry_run else "live", "details":details, "states":states,
             "connected":[k for k,v in details.items() if v],
             "missing":[k for k,v in states.items() if v=="missing"],
-            "checked_at":checked, "gemini_retry_seconds":wait}
+            "checked_at":checked, "latency_ms":timings, "gemini_retry_seconds":wait,"retry_seconds":paused,"budget_retry_seconds":budget}

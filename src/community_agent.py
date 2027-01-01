@@ -54,6 +54,8 @@ class CommunityAgent:
         Fetch unreplied comments/messages (or process manual test comments),
         generate AI replies + evaluate suggestions, and optionally post live replies.
         """
+        from config.settings import live_settings
+        live_reply = live_reply and not live_settings().dry_run
         replied_ids = self._store.load_replied_ids()
         inbox_items: list[dict[str, str]] = []
 

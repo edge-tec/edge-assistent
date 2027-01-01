@@ -211,7 +211,7 @@ class VoiceToolRegistry:
         if self.settings.gemini_api_key:
             try:
                 client = genai.Client(api_key=self.settings.gemini_api_key, http_options={"retry_options": {"attempts": 1}, "timeout": 6_000})
-                resp = measured(client.models.generate_content, _key=self.settings.gemini_api_key,
+                resp = measured(client.models.generate_content, _key=self.settings.gemini_api_key, _db_path=self.settings.db_path,
                     model=self.settings.gemini_model or "gemini-3.5-flash-lite",
                     contents=f"Give concise, accurate, up-to-date factual answer for: {clean_query}",
                     config=types.GenerateContentConfig(
@@ -297,13 +297,12 @@ class VoiceToolRegistry:
 
     def remember_fact(self, category: str, fact_key: str, fact_value: str) -> dict[str, Any]:
         """
-        Save a permanent fact into Long-Term Memory (e.g., Photo Studio name, location, package prices,
+        Request admin approval before saving a permanent fact into Long-Term Memory (e.g., Photo Studio name, location, package prices,
         business goals, client targets, or important decisions) so Edge Assistant remembers it forever.
         category should be one of: 'photo_studio', 'business', 'personal', 'decision'.
         """
         self.triggered_actions.append(f"remember_fact({fact_key})")
-        saved = self.memory.remember(category=category, fact_key=fact_key, fact_value=fact_value)
-        return {"status": "saved", "memory": saved}
+        return self.state.propose("memory",dict(category=category,fact_key=fact_key,fact_value=fact_value))
 
     def add_reminder(
         self,

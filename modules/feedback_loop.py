@@ -145,6 +145,6 @@ def generate_improved_script(
     """
     cfg = settings or Settings()
     database = db or VideoBrainDB(cfg.db_path)
-    gemini = brain or GeminiBrain(api_key=cfg.gemini_api_key, model=cfg.gemini_model)
+    gemini = brain or GeminiBrain(api_key=cfg.gemini_api_key, model=cfg.gemini_model, db_path=cfg.db_path)
     generator = ScriptGenerator(settings=cfg, db=database, brain=gemini)
     return generator.generate(topic=topic, video_format=video_format)

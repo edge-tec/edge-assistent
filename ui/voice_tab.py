@@ -1410,7 +1410,7 @@ LIVE_VOICE_WIDGET_HTML = """
           <button id="bargeToggleBtn" class="barge-toggle">Barge-In ON</button>
           <button id="execToggleBtn">Posts &amp; proposals</button>
           <button onclick="document.getElementById('memToggleBtn').click()">Memory</button>
-          <button id="wakeBtn" class="barge-toggle" aria-pressed="false">Hey Edge</button>
+          <button id="wakeBtn" class="barge-toggle" aria-pressed="false">এই এজ · Wake Word</button>
           <label class="ctx-label" style="margin-left:auto;"><input type="checkbox" id="textOnly"> Text only</label>
           <label><input type="checkbox" disabled id="contextToggle"> Remember history</label>
           <button id="clearContext">Clear history</button>
@@ -1451,6 +1451,11 @@ LIVE_VOICE_WIDGET_HTML = """
         <div class="rv-card"><div class="rv-title" style="color:var(--muted);">Loading recent videos...</div></div>
       </div>
 
+  <div style="display:flex;gap:8px;flex-wrap:wrap;margin:12px 0" role="group" aria-label="কাজ ও হিসাব">
+    <button class="chip" onclick="sendText('এখন কী করব?')">এখন কী করব?</button>
+    <button class="chip" onclick="sendText('আগামীকালের বুকিং দেখাও')">আগামীকালের বুকিং</button>
+    <button class="chip" onclick="sendText('আজ আর গতকালের হিসাব তুলনা করো')">দুই দিনের হিসাব</button>
+  </div>
   <div id="proactiveAlerts" aria-live="polite"></div>
   <div id="reminderPanel" class="memory-panel">
     <div class="panel-hdr" style="color:#34D399;">
@@ -1521,8 +1526,9 @@ LIVE_VOICE_WIDGET_HTML = """
   <div id="memoryPanel" class="memory-panel">
     <div class="panel-hdr" style="color:#818CF8;">
       <svg class="ic" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z"/><path d="M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z"/></svg>
-      <span>আপনার স্থায়ী বিজনেস ও ফটো স্টুডিও মেমোরি</span>
+      <span>ব্যক্তিগত ও ব্যবসার স্থায়ী মেমোরি</span>
     </div>
+    <p>সেভ করা তথ্য অনলাইন AI-এর কাছে যেতে পারে। পাসওয়ার্ড, PIN বা গোপন তথ্য দেবেন না। একই বিষয় সেভ করলে আগের মান বদলাবে।</p>
     <div id="memList">লোড হচ্ছে...</div>
     <div class="mem-add">
       <select id="memCat">
@@ -1579,8 +1585,17 @@ const sessionToken = "__EDGE_TOKEN__";
 async function edgeFetch(url, options = {}) {
   const headers = new Headers(options.headers || {});
   headers.set("X-Edge-UI", "1");
+  if (options.needsPin || options.method === "DELETE") {
+    const pin = await askOwner(null,new AbortController().signal);
+    if (!pin) return new Response(JSON.stringify({detail:"অনুমোদন বাতিল"}),{status:403});
+    headers.set("X-Owner-PIN",pin);
+  }
   if (sessionToken) headers.set("Authorization", "Bearer " + sessionToken);
   const response = await fetch(url, {...options, headers});
+  if (options.method==="DELETE" && !response.ok) {
+    const reason = await response.clone().json().catch(()=>({}));
+    appendBubble("bot",reason.detail || "মুছে ফেলা যায়নি।");
+  }
   if (response.status === 401 && !sessionToken) location.reload();
   return response;
 }
@@ -1651,7 +1666,7 @@ const draftDetailBox = document.getElementById("draftDetailBox");
 let sessionId = "edge_live_" + Math.random().toString(36).slice(2, 9);
 let liveMode = false;
 let isBusy = false;
-let micStream = null;
+let micStream = null, filteredMic = null, ambientRms = .004;
 let audioCtx = null;
 let analyser = null;
 let outAnalyser = null;
@@ -1820,9 +1835,9 @@ function startBargeInMonitor() {
       sum += v * v;
     }
     const rms = Math.sqrt(sum / buf.length);
-    if (rms > 0.072) {
+    if (rms > Math.max(.035, Math.min(.10, ambientRms*4))) {
       bargeLoudFrames++;
-      if (bargeLoudFrames >= 3) {
+      if (bargeLoudFrames >= 2) {
         clearInterval(bargeTimer);
         interruptAndListen();
       }
@@ -1834,10 +1849,27 @@ function startBargeInMonitor() {
 
 function enqueueAudioBase64(b64) {
   if (!b64) return;
-  audioQueue.push(b64);
+  audioQueue.push({b64, decoded:null});
+  prepareNextAudio();
   if (!isPlayingQueue) {
     drainAudioQueue();
   }
+}
+
+// Decode one chunk ahead, keeping playback ordered even when decoding is not.
+function prepareNextAudio() {
+  const item = audioQueue[0];
+  if (!item || item.decoded) return;
+  const epoch = playbackEpoch;
+  item.decoded = (async () => {
+    await ensureAudioContextUnlocked();
+    if (epoch !== playbackEpoch) return null;
+    const raw = atob(item.b64);
+    item.b64 = "";
+    const bytes = new Uint8Array(raw.length);
+    for (let i=0; i<raw.length; i++) bytes[i]=raw.charCodeAt(i);
+    return audioCtx.decodeAudioData(bytes.buffer);
+  })().catch(()=>null);
 }
 
 async function drainAudioQueue() {
@@ -1849,14 +1881,13 @@ async function drainAudioQueue() {
   startBargeInMonitor();
 
   while (epoch === playbackEpoch && audioQueue.length > 0) {
-    const b64 = audioQueue.shift();
+    prepareNextAudio();
+    const item = audioQueue.shift();
+    prepareNextAudio();
     try {
-      await ensureAudioContextUnlocked();
-      const binStr = atob(b64);
-      const bytes = new Uint8Array(binStr.length);
-      for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
-      const audioBuffer = await audioCtx.decodeAudioData(bytes.buffer.slice(0));
+      const audioBuffer = await item.decoded;
       if (epoch !== playbackEpoch) return;
+      if (!audioBuffer) continue;
       await new Promise((resolve) => {
         const src = audioCtx.createBufferSource();
         src.buffer = audioBuffer;
@@ -1991,7 +2022,14 @@ async function startLiveMode() {
     const source = audioCtx.createMediaStreamSource(micStream);
     analyser = audioCtx.createAnalyser();
     analyser.fftSize = 1024;
-    source.connect(analyser);
+    if (audioCtx.createBiquadFilter && audioCtx.createMediaStreamDestination) {
+      const high = audioCtx.createBiquadFilter(), low = audioCtx.createBiquadFilter();
+      high.type = "highpass"; high.frequency.value = 90;
+      low.type = "lowpass"; low.frequency.value = 7400;
+      const output = audioCtx.createMediaStreamDestination();
+      source.connect(high); high.connect(low); low.connect(output); low.connect(analyser);
+      filteredMic = output.stream;
+    } else source.connect(analyser);
 
     liveMode = true;
     if (typeof acquireVoiceKeepAlive === "function") acquireVoiceKeepAlive("Hands-Free Bangla Voice");
@@ -2008,6 +2046,8 @@ async function startLiveMode() {
     stopBtn.style.display = "inline-block";
     beginListeningTurn();
   } catch (err) {
+    if (ticket !== micEpoch) return;
+    stopLiveMode();
     setState("", "মাইক্রোফোন চালু করা যায়নি: " + err.message + " — ব্রাউজারে Microphone Allow করো।");
   } finally { openingMic = false; }
 }
@@ -2026,6 +2066,8 @@ function stopLiveMode() {
   }
   if (micStream) {
     micStream.getTracks().forEach(t => t.stop());
+    filteredMic?.getTracks().forEach(t=>t.stop());
+    filteredMic = null;
     micStream = null;
   }
   stopPlayback();
@@ -2041,13 +2083,14 @@ function beginListeningTurn() {
   if (!liveMode || !micStream || isBusy || disconnected || mediaRecorder?.state === "recording") return;
   loudFrames = 0;
   const turnStart = Date.now();
+  let noiseFloor = 0.004;
   audioChunks = [];
   speechDetected = false;
   speechStartMs = 0;
   lastLoudMs = 0;
 
   const mime = pickMimeType();
-  mediaRecorder = mime ? new MediaRecorder(micStream, { mimeType: mime }) : new MediaRecorder(micStream);
+  mediaRecorder = mime ? new MediaRecorder(filteredMic || micStream, { mimeType: mime }) : new MediaRecorder(filteredMic || micStream);
   mediaRecorder.ondataavailable = (e) => {
     if (e.data && e.data.size > 0) audioChunks.push(e.data);
   };
@@ -2083,18 +2126,20 @@ function beginListeningTurn() {
       if (mediaRecorder.state==="recording") mediaRecorder.stop();
       return;
     }
-    if (rms > 0.032) {
+    const gate = Math.max(0.009, Math.min(0.055, noiseFloor * 2.6));
+    if (!speechDetected && rms < gate) ambientRms = noiseFloor = 0.88*noiseFloor + 0.12*rms;
+    if (rms > (speechDetected ? gate*0.72 : gate)) {
       loudFrames++;
       if (!speechDetected && loudFrames >= 2) {
         speechDetected = true;
         speechStartMs = now;
         sendNowBtn.style.display = "inline-block";
-        setState("recording", "🔴 তোমার কথা রেকর্ড হচ্ছে... শেষ হলে আধা সেকেন্ড চুপ থাকো");
+        setState("recording", "🔴 তোমার কথা রেকর্ড হচ্ছে... শেষ হলে এক সেকেন্ড চুপ থাকো");
       }
       lastLoudMs = now;
     } else {
       loudFrames = 0;
-      if (speechDetected && (now - speechStartMs) > 450 && (now - lastLoudMs) > 540) {
+      if (speechDetected && (now - speechStartMs) > 450 && (now - lastLoudMs) > 800) {
         clearInterval(vadTimer);
         if (mediaRecorder && mediaRecorder.state === "recording") {
           mediaRecorder.stop();
@@ -2104,6 +2149,7 @@ function beginListeningTurn() {
   }, 80);
 }
 
+""" + Path(__file__).with_name("owner_prompt.js").read_text(encoding="utf-8") + """
 async function uploadAudioBlob(blob, mimeType) {
   isBusy = true;
   streamFinished = false;
@@ -2126,12 +2172,47 @@ async function uploadAudioBlob(blob, mimeType) {
   interruptBtn.style.display = "inline-block";
   try {
     activeAbort = new AbortController();
-    const resp = await edgeFetch(API_BASE + "/voice/chat_audio_stream", {
-      method: "POST",
-      body: formData,
-      signal: activeAbort.signal
+    const signal = activeAbort.signal;
+    const sendClip = () => edgeFetch(API_BASE + "/voice/chat_audio_stream", {
+      method: "POST", body: formData, signal
     });
-    if (!resp.ok) throw new Error("Voice stream error " + resp.status);
+    let resp = await sendClip();
+    if (resp.status === 428) {
+      if (epoch !== playbackEpoch) return;
+      setState("", "মালিকের অনুমতি প্রয়োজন");
+      const {detail} = await resp.json().catch(()=>({}));
+      let pin = await askOwner(blob,signal,detail);
+      if (signal.aborted || epoch !== playbackEpoch) return;
+      if (pin instanceof Blob) {
+        setState("thinking","কণ্ঠ ও পাঁচটি অঙ্ক যাচাই করছি…");
+        formData.set("proof",pin,"live.webm");
+        try { resp = await sendClip(); } finally { formData.delete("proof"); }
+        if (signal.aborted || epoch !== playbackEpoch) return;
+        if (resp.ok) return await consumeNdjsonStream(resp,botEl,epoch);
+        if (![422,428,503].includes(resp.status)) throw Error("যাচাই করা যায়নি।");
+        pin = await askOwner(blob,signal,"লাইভ যাচাই হয়নি। রেকর্ড শুনে PIN দিন।");
+      }
+      if (signal.aborted || epoch !== playbackEpoch) return;
+      if (!pin) throw new Error("অনুমতি দেওয়া হয়নি। অডিও বাদ দেওয়া হয়েছে।");
+      if (pin === "guest") {
+        const guestData = new FormData();
+        guestData.set("audio",blob,"question.webm");
+        setState("thinking","অতিথির প্রশ্ন শুনছি…");
+        const response = await edgeFetch(API_BASE+"/voice/guest",{method:"POST",body:guestData,signal});
+        const answer = await response.json();
+        if (epoch !== playbackEpoch) return;
+        if (!response.ok) throw Error(answer.detail || "অতিথির প্রশ্ন বোঝা যায়নি।");
+        botEl.textContent = "অতিথি · "+answer.reply;
+        stopLiveMode();
+        return;
+      }
+      formData.set("owner_pin",pin);
+      try { resp = await sendClip(); } finally { formData.delete("owner_pin"); }
+    }
+    if (!resp.ok) {
+      const reason = await resp.json().catch(()=>({}));
+      throw new Error(typeof reason.detail === "string" ? reason.detail : "Voice error " + resp.status);
+    }
     await consumeNdjsonStream(resp, botEl, epoch);
   } catch (err) {
     if (epoch !== playbackEpoch || err.name === "AbortError") return;
@@ -2271,7 +2352,7 @@ async function refreshMemoryList() {
     const d = await r.json();
     const facts = d.facts || [];
     if (!facts.length) {
-      memList.innerHTML = "<div style='color:#9AA0A6;font-size:0.86rem;'>এখনো কোনো মেমোরি সেভ নেই। নিচে যোগ করুন অথবা ভয়েসে বলুন: 'মনে রাখো আমার স্টুডিওর নাম...'</div>";
+      memList.innerHTML = "<div style='color:#9AA0A6;font-size:0.86rem;'>এখনো কোনো মেমোরি সেভ নেই। নিচে যোগ করুন অথবা ভয়েসে বলুন: 'মনে রাখো, আমার চ্যানেলের নাম ...'</div>";
       return;
     }
     memList.innerHTML = facts.map(f =>
@@ -2296,11 +2377,20 @@ memToggleBtn.addEventListener("click", () => {
 
 memSaveBtn.addEventListener("click", async () => {
   if (!memKey.value.trim() || !memVal.value.trim()) return;
-  await edgeFetch(API_BASE + "/voice/memory", {
-    method: "POST",
+  const saveFact = needsPin => edgeFetch(API_BASE + "/voice/memory", {
+    method: "POST", needsPin,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ category: memCat.value, fact_key: memKey.value.trim(), fact_value: memVal.value.trim() })
   });
+  try {
+    let result = await saveFact(false);
+    if (result.status===428) result=await saveFact(true);
+    if (!result.ok) {
+      const reason=await result.json().catch(()=>({}));
+      appendBubble("bot",typeof reason.detail==="string" ? reason.detail : "মেমোরি সেভ হয়নি।");
+      return;
+    }
+  } catch { appendBubble("bot","সেভ হয়েছে কি না নিশ্চিত হওয়া যায়নি। তালিকা দেখুন।"); return; }
   memKey.value = "";
   memVal.value = "";
   refreshMemoryList();
@@ -2478,8 +2568,10 @@ remSaveBtn.addEventListener("click", async () => {
   refreshRemindersList();
 });
 
+let checkingReminders = false;
 async function checkDueReminders() {
-  if (isBusy || disconnected || liveMode || wake) return;
+  if (checkingReminders || isBusy || isPlayingQueue || disconnected || liveMode || wake || document.hidden) return;
+  checkingReminders = true;
   const epoch = playbackEpoch;
   try {
     const resp = await edgeFetch(API_BASE + "/voice/reminders/check_due", {
@@ -2494,16 +2586,18 @@ async function checkDueReminders() {
     if (!resp.ok) return;
     const data = await resp.json();
     const alerts = data.alerts || [];
-    if (!alerts.length || epoch !== playbackEpoch || liveMode || wake || isBusy) return;
+    if (!alerts.length) return;
+    const canSpeak = epoch === playbackEpoch && !liveMode && !wake && !isBusy &&
+      !isPlayingQueue && !document.hidden && !disconnected;
     refreshRemindersList();
     for (const al of alerts) {
       appendBubble("bot", "⏰ [রিমাইন্ডার অ্যালার্ট] " + (al.alert_text || al.title), ["proactive_reminder_alert"]);
-      if (al.audio_base64) {
+      if (canSpeak && al.audio_base64) {
         streamFinished = true;
         enqueueAudioBase64(al.audio_base64);
       }
     }
-  } catch (e) {}
+  } catch (e) {} finally { checkingReminders = false; }
 }
 
 // Initial pending count load + proactive check every 30s
@@ -3165,6 +3259,12 @@ async function startGeminiLiveCall() {
       }
       let msg;
       try { msg = JSON.parse(event.data); } catch (e) { return; }
+      if (msg.type === "speaker_guard") {
+        stopGeminiLiveCall("কণ্ঠ সুরক্ষা চালু আছে।");
+        appendBubble("bot","কণ্ঠ সুরক্ষার জন্য প্রতিটি বক্তব্য আগে যাচাই হবে।");
+        startLiveMode();
+        return;
+      }
       if (msg.type === "ready") {
         if (latencyBadge) latencyBadge.textContent = "🟢 Live · " + (msg.voice || "Fola");
         setState("listening", "📞 লাইভ কল সংযুক্ত! সরাসরি বাংলায় কথা বলুন...");
@@ -3287,6 +3387,8 @@ def render_voice_tab(
     with st.container(key="assistant_frame"):
         st.iframe(html_payload, height=850)
     st.link_button("Full-screen voice", f"{api_base}/live", icon=":material/open_in_new:")
+    from ui.owner_voice import render_owner
+    render_owner(settings)
     with st.expander("সহকারীর সম্বোধন ও উত্তরের ধরন"):
         address, length = state.style()
         with st.form("assistant_style"):

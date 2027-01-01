@@ -147,3 +147,148 @@ class IntegrationTests(unittest.TestCase):
                 self.assertEqual(brain.generate_structured("test", Result).answer, "OK")
         self.assertEqual(calls.count("primary"),1)
         self.assertEqual(len(calls),3)
+
+    def test_rolling_shared_limits(self):
+        from modules import api_quota as quota
+        path=self.cfg.db_path
+        send=Mock(return_value=SimpleNamespace())
+        quota.configure(path,1,2)
+        with patch("modules.api_quota.time.time",return_value=100000) as clock:
+            measured(send,_key="fake-secret",model="primary")
+            with self.assertRaises(quota.BudgetExceeded) as caught:
+                measured(send,_key="fake-secret",model="secondary")
+            self.assertEqual(caught.exception.seconds,60)
+            clock.return_value+=60
+            measured(send,_key="fake-secret",model="secondary")
+            self.assertEqual(quota.status(path)["retry_seconds"],86340)
+            quota.configure(path,0,1)
+            self.assertEqual(quota.status(path)["retry_seconds"],86400)
+            clock.return_value+=86400
+            self.assertEqual(quota.status(path)["day_used"],0)
+        self.assertEqual(send.call_count,2)
+        self.assertNotIn(b"fake-secret",path.read_bytes())
+
+    def test_concurrent_reservations(self):
+        from modules import api_quota as quota
+        from concurrent.futures import ThreadPoolExecutor
+        path=self.cfg.db_path
+        quota.configure(path,4,0)
+        def reserve(_):
+            try:
+                quota.status(path,reserve=True)
+                return True
+            except quota.BudgetExceeded:
+                return False
+        with ThreadPoolExecutor(8) as pool:
+            self.assertEqual(sum(pool.map(reserve,range(24))),4)
+        self.assertEqual(quota.status(path)["minute_used"],4)
+
+    def test_probe_recovery_and_isolation(self):
+        import sqlite3
+        self.get.side_effect=[reply(429,{},{"retry-after":"20"}),reply(200,{"hits":[]})]
+        def probe(name,values,path):
+            if name=="pixabay":
+                return _probe(name,values,path)
+            if name=="youtube_data":
+                raise RuntimeError("secret")
+            return "connected"
+        with patch("modules.integration_status._probe",side_effect=probe) as mocked, patch("time.time",return_value=100000) as clock:
+            status=integration_status(self.cfg,live=True)
+            self.assertEqual(status["retry_seconds"]["pixabay"],20)
+            self.assertEqual(status["states"]["youtube_data"],"unverified")
+            mocked.reset_mock()
+            limits._limits.clear()
+            integration_status(self.cfg,live=True)
+            mocked.assert_not_called()
+            clock.return_value+=21
+            self.assertTrue(integration_status(self.cfg,live=True)["details"]["pixabay"])
+            mocked.assert_called_once()
+            with sqlite3.connect(self.cfg.db_path) as db:
+                db.execute("UPDATE integration_checks SET states='{'")
+            self.assertIsNone(integration_status(self.cfg)["checked_at"])
+
+    def test_transient_switch_and_permanent_failure(self):
+        from modules.gemini_client import GeminiBrain
+        from pydantic import BaseModel
+        class Result(BaseModel):
+            answer: str
+        with patch("modules.gemini_client.genai.Client") as factory:
+            send=factory.return_value.models.generate_content
+            brain=GeminiBrain("fake","primary",db_path=self.cfg.db_path)
+            send.side_effect=[RuntimeError("503"),SimpleNamespace(text='{"answer":"ok"}')]
+            self.assertEqual(brain.generate_structured("test",Result).answer,"ok")
+            self.assertNotEqual(*[call.kwargs["model"] for call in send.call_args_list])
+            for code in (400,401,403):
+                send.reset_mock()
+                send.side_effect=RuntimeError(f"{code} fake-secret")
+                with self.assertRaises(RuntimeError) as caught:
+                    brain.generate_structured("test",Result)
+                self.assertNotIn("fake-secret",str(caught.exception))
+                send.assert_called_once()
+
+    def test_alternate_cooldown_blocks_audio(self):
+        from modules.voice_fallback import alternate
+        cfg=replace(self.cfg,voice_fallback_url="https://example.invalid",voice_fallback_model="test",
+                    voice_fallback_stt="test",voice_fallback_key="fake-secret")
+        self.post.return_value=reply(429,{},{"Retry-After":"90"})
+        self.assertIsNone(alternate(cfg,text="hello"))
+        self.assertIsNone(alternate(cfg,audio=b"sample"))
+        self.post.assert_called_once()
+        self.assertNotIn(b"fake-secret",cfg.db_path.read_bytes())
+
+    def test_report_window_and_redaction(self):
+        from modules.integration_health import IntegrationHealthEngine
+        log=self.cfg.db_path.with_suffix(".log")
+        log.write_text("ERROR 429 fake-secret")
+        engine=IntegrationHealthEngine(replace(self.cfg,log_file=log))
+        with engine.connect() as db:
+            db.executemany("INSERT INTO api_retry_events(service,event_type) VALUES('test',?)",[("retry",)]*44)
+            db.execute("INSERT INTO api_retry_events(service,event_type,created_at) VALUES('test','retry','2000-01-01')")
+        report=engine.get_quota_and_error_report()
+        self.assertEqual(report["retry_count"],44)
+        self.assertEqual(len(report["recent_events"]),40)
+        self.assertNotIn("fake-secret",json.dumps(report))
+
+    def test_quota_form_persists_without_api_calls(self):
+        from streamlit.testing.v1 import AppTest
+        from modules import api_quota
+        ui=AppTest.from_string("""
+import streamlit as st
+from ui.integration_health_ui import render_integration_health_dashboard
+render_integration_health_dashboard(st.session_state.cfg,lambda *args:None)
+""",default_timeout=10)
+        ui.session_state["cfg"]=replace(self.cfg,voices_dir=self.cfg.db_path.parent/"voices")
+        with patch("ui.integration_health_ui.render_youtube_connect_hub"):
+            ui.run()
+            self.assertFalse(ui.exception)
+            next(x for x in ui.number_input if x.label=="প্রতি ৬০ সেকেন্ড").set_value(12)
+            next(x for x in ui.button if x.label=="সীমা সেভ করুন").click().run()
+            self.assertFalse(ui.exception)
+        self.assertEqual(api_quota.status(self.cfg.db_path)["minute_limit"],12)
+        self.post.assert_not_called()
+        self.get.assert_not_called()
+
+    def test_database_failure_blocks_billed_call(self):
+        import sqlite3
+        from modules import api_quota
+        api_quota.configure(self.cfg.db_path,10,20)
+        with sqlite3.connect(self.cfg.db_path) as db:
+            db.execute("DROP TABLE ai_requests")
+        call=Mock()
+        with self.assertRaises(api_quota.BudgetUnavailable):
+            measured(call,_key="k",model="primary")
+        call.assert_not_called()
+
+    def test_embedding_and_probe_respect_budget(self):
+        from modules import api_quota
+        from modules.knowledge_rag import BusinessKnowledgeRAG
+        api_quota.configure(self.cfg.db_path,1,0)
+        with patch("modules.knowledge_rag.genai.Client") as factory:
+            embed=factory.return_value.models.embed_content
+            embed.return_value=SimpleNamespace(embeddings=[SimpleNamespace(values=[3,4])])
+            rag=BusinessKnowledgeRAG(self.cfg)
+            self.assertEqual(rag._embed_single("sample"),[0.6,0.8])
+            self.assertIsNone(rag._embed_single("blocked"))
+            embed.assert_called_once()
+        self.assertEqual(integration_status(self.cfg,live=True)["states"]["gemini_ai"],"quota_limited")
+        self.post.assert_not_called()

@@ -15,8 +15,9 @@ from fastapi import WebSocket, WebSocketDisconnect
 from google import genai
 
 from config.settings import Settings
-from modules import access
+from modules import access, owner_voice, gemini_limits, api_quota
 from modules.operations import Ops
+from modules.bangla_dialogue import memory_turn
 from modules.voice_agent import BanglaVoiceAgent
 from modules.voice_tools import VoiceToolRegistry
 
@@ -150,6 +151,11 @@ async def run_live_websocket(
 
     await websocket.accept(subprotocol="edge-live" if "edge-live" in websocket.scope.get("subprotocols", []) else None)
 
+    if owner_voice.enabled(settings):
+        await websocket.send_json({"type":"speaker_guard"})
+        await websocket.close(code=1000)
+        return
+
     if not settings.gemini_api_key.strip():
         await websocket.send_json({"type": "error", "message": "GEMINI_API_KEY কনফিগার করা নেই।"})
         await websocket.close(code=1011)
@@ -170,9 +176,10 @@ async def run_live_websocket(
     system_instruction = f"{agent.system_prompt()}{LIVE_CALL_ADDENDUM}\n\n{snapshot}{hist_block}"
     tool_declarations = build_live_tool_declarations(agent.tools)
 
-    client = genai.Client(api_key=settings.gemini_api_key.strip(), http_options={"api_version": "v1beta"})
+    client = genai.Client(api_key=settings.gemini_api_key.strip(), http_options={"api_version": "v1beta","retry_options":{"attempts":1}})
 
     try:
+        await asyncio.to_thread(gemini_limits.admit,settings.gemini_api_key,LIVE_MODEL,settings.db_path)
         interaction = await asyncio.to_thread(
             client.interactions.create,
             model=LIVE_MODEL,
@@ -187,8 +194,14 @@ async def run_live_websocket(
             api_version="v1beta",
         )
     except Exception as exc:
-        logger.warning("Failed to create Gemini Live 1 interaction: %s", exc)
-        await websocket.send_json({"type": "error", "message": f"Gemini Live সংযোগ তৈরি করা যায়নি: {type(exc).__name__}"})
+        if gemini_limits.category(exc)=="quota_429" and not isinstance(exc,gemini_limits.RateLimited):
+            api_quota.route_event(settings.db_path,"quota_429","Live interaction")
+            exc = gemini_limits.note_limit(settings.gemini_api_key,LIVE_MODEL,getattr(exc,"response",None),getattr(exc,"details",None) or str(exc),settings.db_path)
+        logger.warning("Failed to create Gemini Live 1 interaction: %s", gemini_limits.category(exc))
+        message = "Gemini Live সংযোগ তৈরি করা যায়নি।"
+        if isinstance(exc,(api_quota.BudgetExceeded,gemini_limits.RateLimited)):
+            message = f"অনুরোধসীমা পূর্ণ। প্রায় {exc.seconds} সেকেন্ড পরে চেষ্টা করুন।"
+        await websocket.send_json({"type":"error","message":message})
         await websocket.close(code=1011)
         return
 
@@ -221,6 +234,10 @@ async def run_live_websocket(
                         message = await websocket.receive()
                         msg_type = message.get("type")
                         if msg_type == "websocket.disconnect":
+                            return
+                        if owner_voice.enabled(settings):
+                            await _safe_send_json({"type":"speaker_guard"})
+                            await websocket.close(code=1000)
                             return
                         raw_bytes = message.get("bytes")
                         if raw_bytes:
@@ -335,6 +352,10 @@ async def run_live_websocket(
                                 if src == "user":
                                     last_user_text = full
                                 elif src == "model":
+                                    if memory_turn(agent.tools.triggered_actions):
+                                        agent.tools.reset_turn_actions()
+                                        last_user_text=""
+                                        continue
                                     with contextlib.suppress(Exception):
                                         agent.tools.state.save_turn(
                                             last_user_text or "(লাইভ ভয়েস কল)",

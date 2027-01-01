@@ -88,6 +88,8 @@ class ExecutiveAutomationEngine:
             "address": "Dhaka, Bangladesh",
         }
         for row in facts:
+            if row.get("category")=="personal":
+                continue
             key = str(row.get("fact_key", "")).lower()
             val = str(row.get("fact_value", "")).strip()
             if not val:

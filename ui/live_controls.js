@@ -14,7 +14,7 @@ function disableWake() {
     previous.onend = null;
     previous.abort();
   }
-  wakeBtn.textContent = SpeechEngine ? "Hey Edge · চালু করুন" : "এই ব্রাউজারে Wake Word নেই";
+  wakeBtn.textContent = SpeechEngine ? "এই এজ · চালু করুন" : "এই ব্রাউজারে Wake Word নেই";
   wakeBtn.setAttribute("aria-pressed","false");
 }
 if (!SpeechEngine) {
@@ -25,17 +25,17 @@ wakeBtn.onclick = async () => {
   if (wake) return disableWake();
   if (disconnected) return;
   if (liveMode || openingMic || isBusy) return setState("", "আগে লাইভ কথোপকথন বন্ধ করুন।");
-  if (!confirm("ট্যাব খোলা থাকলে ব্রাউজার ‘Hey Edge’ শুনবে। ব্রাউজারের ভয়েস সেবা অডিও অনলাইনে প্রক্রিয়া করতে পারে। চালু করবেন?")) return;
+  if (!confirm("ট্যাব খোলা থাকলে ব্রাউজার ‘এই এজ’, ‘শোনো’, ‘এজ অ্যাসিস্ট্যান্ট’ বা ‘Hey Edge’ শুনবে। ব্রাউজারের ভয়েস সেবা অডিও অনলাইনে প্রক্রিয়া করতে পারে। চালু করবেন?")) return;
   await ensureAudioContextUnlocked();
   const listener = new SpeechEngine();
   wake = listener;
-  listener.lang = "en-US";
+  listener.lang = "bn-BD";
   listener.continuous = true;
   listener.interimResults = false;
   listener.onresult = e => {
     if (listener !== wake) return;
     for (let i=e.resultIndex;i<e.results.length;i++) {
-      if (e.results[i].isFinal && /\bhey[\s,]+edge\b/i.test(e.results[i][0].transcript)) {
+      if (e.results[i].isFinal && /(?:^|[\s,])(?:hey[\s,]+edge|(?:এই|হে)\s*এজ|শোনো|শুনো|এজ\s*অ্যাসিস্ট্যান্ট)(?=$|[\s,.!?।])/i.test(e.results[i][0].transcript)) {
         disableWake();
         startLiveMode();
         break;
@@ -118,7 +118,7 @@ async function changeContext(clear) {
   contextToggle.disabled = true;
   try {
     const r = await edgeFetch(API_BASE+"/voice/context",{
-      method:"POST",headers:{"Content-Type":"application/json"},
+      method:"POST",needsPin:clear,headers:{"Content-Type":"application/json"},
       body:JSON.stringify({remember:contextToggle.checked,clear})
     });
     if (!r.ok) throw Error();
@@ -138,7 +138,7 @@ document.getElementById("clearContext").onclick = ()=>{
   }
 };
 
-const labels = {research_render:"রিসার্চ থেকে ভিডিও তৈরি",facebook:"Facebook পোস্ট প্রকাশ",telegram:"Telegram বার্তা পাঠানো",
+const labels = {memory:"স্থায়ী মেমরিতে রাখুন",research_render:"রিসার্চ থেকে ভিডিও তৈরি",facebook:"Facebook পোস্ট প্রকাশ",telegram:"Telegram বার্তা পাঠানো",
                 whatsapp:"WhatsApp মেসেজ পাঠানো",email:"ইমেইল পাঠানো",
                 video:"ভিডিও তৈরি ও প্রকাশ",ledger:"আয়–ব্যয় নথিভুক্ত করা"};
 let pendingView = "";
@@ -159,7 +159,8 @@ async function refreshApprovals() {
       const details = document.createElement("div");
       details.style.cssText="white-space:pre-wrap;overflow-wrap:anywhere;margin:12px 0";
       const p = item.payload;
-      if (item.kind==="ledger") details.textContent = [p.entry_type, "৳"+p.amount, p.category, p.note].join(" · ");
+      if (item.kind==="memory") details.textContent = [p.category,p.fact_key,p.fact_value].join(" · ");
+      else if (item.kind==="ledger") details.textContent = [p.entry_type, "৳"+p.amount, p.category, p.note].join(" · ");
       else if (item.kind==="research_render") details.textContent = [p.topic,p.profile,p.region,p.language,"শুধু লোকাল রেন্ডার"].join(" · ");
       else if (item.kind==="video") details.textContent = p.topic+" · "+p.format+" · "+
         (p.dry_run ? "শুধু লোকাল রেন্ডার" : "লাইভ · সংযুক্ত YouTube, Facebook ও Telegram অ্যাকাউন্টে যাবে");
@@ -173,10 +174,11 @@ async function refreshApprovals() {
           card.querySelectorAll("button").forEach(b=>b.disabled=true);
           try {
             const response = await edgeFetch(API_BASE+"/voice/approvals/"+item.id,{
-              method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({approve})
+              method:"POST",needsPin:approve && item.pin_required,headers:{"Content-Type":"application/json"},body:JSON.stringify({approve})
             });
             const result = await response.json();
             appendBubble("bot", title.textContent+" · "+(result.status || result.detail || "যাচাই করুন"));
+            if (item.kind==="memory" && result.status==="saved") refreshMemoryList();
             refreshExecList();
           } catch { appendBubble("bot","ফলাফল জানা যায়নি। আবার পাঠানোর আগে যাচাই করুন।"); }
           finally { pendingView="";refreshApprovals(); }
@@ -212,11 +214,16 @@ async function refreshProactiveAlerts() {
       body.textContent = a.message;
       const dismiss = document.createElement("button");
       dismiss.className = "chip";
-      dismiss.textContent = "ঠিক আছে";
+      dismiss.textContent = "দেখেছি";
       dismiss.onclick = async () => {
         dismiss.disabled = true;
-        try { await edgeFetch(API_BASE+"/voice/alerts/"+a.id+"/ack",{method:"POST"}); }
-        finally { alertsView = ""; refreshProactiveAlerts(); }
+        try {
+          const result = await edgeFetch(API_BASE+"/voice/alerts/"+a.id+"/ack",{method:"POST"});
+          if (!result.ok) throw Error();
+          alertsView = "";
+          await refreshProactiveAlerts();
+        } catch { dismiss.textContent="আবার চেষ্টা করুন"; }
+        finally { dismiss.disabled=false; }
       };
       card.append(title, body, dismiss);
       box.append(card);

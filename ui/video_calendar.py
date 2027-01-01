@@ -94,16 +94,20 @@ def month_view(service,zone):
 
 def thumbnail_comparison(library, info):
     sha = info["sha"]
-    if info.get("alternate_second") is None or not library.cover(sha,"B").exists():
+    choice_b = library.cover(sha,"B")
+    if not choice_b.exists():
         st.caption("No distinct second thumbnail found. Reinspect older videos to generate alternatives.")
         return
+    from modules.video_checks import digest
+    marker = choice_b.with_suffix(".ai")
+    generated = marker.exists() and marker.read_text()==digest(choice_b)
     trial = library.trial(sha)
     with st.expander("Thumbnail A/B · compare and select"):
         st.caption("Enter actual impressions and clicks manually. This comparison does not rotate thumbnails or modify existing posts.")
         columns = st.columns(2)
-        for column, variant, second in zip(columns,"AB",[info["cover_second"],info["alternate_second"]]):
+        for column, variant, second in zip(columns,"AB",[info["cover_second"],info.get("alternate_second")]):
             path = library.cover(sha,variant)
-            column.image(str(path),width=200,caption=f"{variant} · {second:.2f}s")
+            column.image(str(path),width=200,caption="B · AI" if variant=="B" and generated else f"{variant} · {second or 0:.2f}s")
             column.download_button(f"Download {variant}",path.read_bytes(),file_name=f"cover-{variant}.jpg",mime="image/jpeg")
         with st.form("trial_"+sha):
             numbers = []
@@ -117,10 +121,20 @@ def thumbnail_comparison(library, info):
                     st.rerun()
                 except ValueError as exc:
                     st.error(str(exc))
+        from modules.studio_tools import ctr_range
+        intervals = []
         for col, variant in zip(st.columns(2),"ab"):
             count = trial["impressions_"+variant]
             clicks = trial["clicks_"+variant]
             col.metric(f"CTR {variant.upper()}",f"{100*clicks/count:.2f}%" if count else "—")
+            interval = ctr_range(count,clicks)
+            if interval:
+                intervals.append(interval)
+                col.caption(f"95% Wilson · {interval[0]:.1%} – {interval[1]:.1%}")
+        if len(intervals)==2:
+            a,b = intervals
+            winner = "A" if a[0]>b[1] else "B" if b[0]>a[1] else None
+            st.caption(f"{winner} এগিয়ে। দর্শক ও সময় তুলনীয় কি না যাচাই করুন।" if winner else "ফলাফলের সীমা মিলে যাচ্ছে। আরও তথ্য প্রয়োজন।")
 
 
 def render_calendar(cfg):
@@ -166,7 +180,7 @@ def render_calendar(cfg):
             left.download_button("Download thumbnail",cover.read_bytes(),file_name=chosen.stem+".jpg",mime="image/jpeg")
         right.metric("Technical score",f"{info['score']}/100")
         right.caption(f"{info['width']} × {info['height']} · {info['fps']} fps · {info['seconds']} s · mean audio {info['audio_db']} dB")
-        right.caption("Checks five frames and up to one minute of audio. A high score does not establish originality or usage rights.")
+        right.caption("Checks five frames, full audio levels and stream duration differences. A high score does not establish originality or usage rights.")
         for issue in info["warnings"]:
             right.warning(issue)
         for issue in info["blockers"]:

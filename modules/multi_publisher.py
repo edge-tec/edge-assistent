@@ -347,7 +347,7 @@ class MultiPlatformEngine:
             "- Set should_reply=false ONLY for spam or abusive messages."
         )
 
-        brain = GeminiBrain(api_key=self.settings.gemini_api_key, model=self.settings.gemini_model)
+        brain = GeminiBrain(api_key=self.settings.gemini_api_key, model=self.settings.gemini_model, db_path=self.settings.db_path)
         ai_res = brain.generate_structured(prompt=prompt, schema=WhatsAppAIResponse, temperature=0.5)
 
         send_res: dict[str, Any] = {"status": "skipped"}

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import sqlite3
+import time
+import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -73,6 +75,8 @@ class ReminderStore:
                 );
                 """
             )
+            conn.execute("""CREATE TABLE IF NOT EXISTS reminder_speech(
+                reminder_id INTEGER PRIMARY KEY, claim TEXT NOT NULL, expires REAL NOT NULL)""")
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_reminders_status_due ON assistant_reminders(status, due_at);"
             )
@@ -133,15 +137,44 @@ class ReminderStore:
                 """
                 SELECT * FROM assistant_reminders
                 WHERE status = 'pending' AND notified = 0 AND due_at <= ?
-                ORDER BY due_at ASC
+                ORDER BY priority='high' DESC, due_at ASC, id
                 """,
                 (now_str,),
             ).fetchall()
             return [dict(r) for r in rows]
 
-    def mark_notified(self, reminder_id: int) -> None:
+    @contextmanager
+    def spoken_alert(self, reminder_id):
+        """Reserve the utterance across tabs without holding SQLite during TTS."""
+        token=uuid.uuid4().hex
         with self.connect() as conn:
-            conn.execute("UPDATE assistant_reminders SET notified = 1 WHERE id = ?", (int(reminder_id),))
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("DELETE FROM reminder_speech WHERE expires<=?",(time.time(),))
+            acquired=conn.execute("""INSERT OR IGNORE INTO reminder_speech
+                SELECT id,?,? FROM assistant_reminders
+                WHERE id=? AND notified=0 AND status='pending'""",
+                (token,time.time()+90,reminder_id)).rowcount
+        if not acquired:
+            yield None
+            return
+        try:
+            yield token
+        finally:
+            with self.connect() as conn:
+                conn.execute("DELETE FROM reminder_speech WHERE reminder_id=? AND claim=?",(reminder_id,token))
+
+    def mark_notified(self, reminder_id: int, token: str) -> bool:
+        with self.connect() as conn:
+            return conn.execute("""UPDATE assistant_reminders SET notified=1
+                WHERE id=? AND status='pending' AND notified=0 AND EXISTS
+                (SELECT 1 FROM reminder_speech WHERE reminder_id=? AND claim=?)""",
+                (reminder_id,reminder_id,token)).rowcount==1
+
+    @staticmethod
+    def _retire_alert(conn,reminder_id):
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='proactive_alerts'").fetchone():
+            conn.execute("""UPDATE proactive_alerts SET acknowledged=1
+                WHERE alert_type='reminder' AND alert_key LIKE ?""",(f"rem:{int(reminder_id)}:%",))
 
     def mark_done(self, reminder_id: int) -> None:
         with self.connect() as conn:
@@ -149,10 +182,12 @@ class ReminderStore:
                 "UPDATE assistant_reminders SET status = 'done', notified = 1 WHERE id = ?",
                 (int(reminder_id),),
             )
+            self._retire_alert(conn,reminder_id)
 
     def delete_reminder(self, reminder_id: int) -> None:
         with self.connect() as conn:
             conn.execute("DELETE FROM assistant_reminders WHERE id = ?", (int(reminder_id),))
+            self._retire_alert(conn,reminder_id)
 
     def render_for_prompt(self, limit: int = 12) -> str:
         """Format pending reminders for live injection into Edge Assistant prompts."""

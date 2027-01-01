@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Query, Request, UploadFile, WebSocket
+from fastapi import BackgroundTasks, Header, FastAPI, File, Form, HTTPException, Query, Request, UploadFile, WebSocket
 from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field, StringConstraints
 from typing import Annotated
@@ -20,6 +20,8 @@ NonEmpty = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)
 from config.settings import Settings, setup_logging, live_settings as _live_settings
 from database.db import VideoBrainDB
 from modules.assistant_state import AssistantState
+from modules import owner_voice
+from modules.bangla_dialogue import history_item
 from modules.voice_agent import VOICE_CACHE_DIR, BanglaVoiceAgent, cleanup_old_audio
 
 
@@ -152,6 +154,7 @@ async def voice_chat_stream(req: TextVoiceRequest) -> StreamingResponse:
 
     def _gen():
         full_reply = ""
+        actions = []
         for event in agent.stream_turn(
             transcript=user_text,
             speak=req.speak,
@@ -160,14 +163,35 @@ async def voice_chat_stream(req: TextVoiceRequest) -> StreamingResponse:
             rate=req.rate,
         ):
             if event.get("type") == "done":
+                actions=event.get("actions",[])
                 full_reply = event.get("full_reply", "") if event.get("provider") not in ("interrupted","unavailable") else ""
             yield (json.dumps(event, ensure_ascii=False) + "\n").encode("utf-8")
 
         if full_reply:
-            history.append({"user": user_text, "assistant": full_reply})
+            history.append(history_item(user_text,full_reply,actions))
             _SESSION_HISTORY[req.session_id] = history[-10:]
 
     return StreamingResponse(_gen(), media_type="application/x-ndjson")
+
+
+async def _check_speaker(audio, pin, proof=None):
+    from modules.speaker_encoder import MAX_BYTES, UnclearVoice
+    data = await audio.read(MAX_BYTES+1)
+    if not data or len(data)>MAX_BYTES:
+        raise HTTPException(400,"খালি বা অতিরিক্ত বড় রেকর্ডিং।")
+    try:
+        sample = await proof.read(MAX_BYTES+1) if proof else None
+        await run_in_threadpool(owner_voice.verify_turn, _live_settings(), data, pin, sample)
+    except owner_voice.Challenge as exc:
+        raise HTTPException(428,{"challenge":str(exc)}) from None
+    except owner_voice.OwnerRequired as exc:
+        raise HTTPException(403 if pin else 428, str(exc)) from None
+    except UnclearVoice as exc:
+        raise HTTPException(422,str(exc)) from None
+    except Exception:
+        logger.exception("Speaker verification unavailable")
+        raise HTTPException(503,"কণ্ঠ যাচাই করা যাচ্ছে না। অনুরোধ বন্ধ রাখা হয়েছে।") from None
+    return data
 
 
 @app.post("/voice/chat_audio_stream")
@@ -176,18 +200,18 @@ async def voice_chat_audio_stream(
     session_id: str = Form(default="live"),
     voice: str = Form(default="bn-BD-NabanitaNeural"),
     rate: str = Form(default="+10%"),
+    owner_pin: str = Form(default=""),
+    proof: UploadFile | None = File(default=None),
 ) -> StreamingResponse:
     """Real-time NDJSON audio-in -> sentence-by-sentence Bangla audio-out stream."""
-    audio_bytes = await audio.read()
-    if not audio_bytes:
-        raise HTTPException(status_code=400, detail="Audio is empty.")
-
+    audio_bytes = await _check_speaker(audio, owner_pin, proof)
     mime_type = audio.content_type or "audio/webm"
     history = list(_SESSION_HISTORY.get(session_id, []))
     agent = await run_in_threadpool(_get_agent)
 
     def _gen():
         full_reply = ""
+        actions = []
         question = "(ভয়েস মেসেজ)"
         for event in agent.stream_turn(
             audio_bytes=audio_bytes,
@@ -198,11 +222,12 @@ async def voice_chat_audio_stream(
         ):
             if event.get("type") == "done":
                 question = event.get("transcript") or "(ভয়েস মেসেজ)"
+                actions=event.get("actions",[])
                 full_reply = event.get("full_reply", "") if event.get("provider") not in ("interrupted","unavailable") else ""
             yield (json.dumps(event, ensure_ascii=False) + "\n").encode("utf-8")
 
         if full_reply:
-            history.append({"user": question, "assistant": full_reply})
+            history.append(history_item(question,full_reply,actions))
             _SESSION_HISTORY[session_id] = history[-10:]
 
     return StreamingResponse(_gen(), media_type="application/x-ndjson")
@@ -229,7 +254,7 @@ def voice_chat_text(req: TextVoiceRequest) -> dict[str, Any]:
         logger.exception("Live voice text turn failed: %s", exc)
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
-    history.append({"user": result.transcript, "assistant": result.reply_text})
+    history.append(history_item(result.transcript,result.reply_text,result.actions_triggered))
     _SESSION_HISTORY[req.session_id] = history[-10:]
 
     audio_url: str | None = None
@@ -255,26 +280,42 @@ def list_memory_facts() -> dict[str, Any]:
     """List all permanently saved business & photo studio facts."""
     from modules.memory_store import AssistantMemoryStore
 
-    store = AssistantMemoryStore(settings.db_path)
+    store = AssistantMemoryStore(_live_settings().db_path)
     return {"facts": store.list_facts(limit=50)}
 
 
 @app.post("/voice/memory")
-def add_memory_fact(req: MemoryItemRequest) -> dict[str, Any]:
+def add_memory_fact(req: MemoryItemRequest, x_owner_pin: str = Header("")) -> dict[str, Any]:
     """Save or update a permanent business/photo-studio fact."""
     from modules.memory_store import AssistantMemoryStore
 
-    store = AssistantMemoryStore(settings.db_path)
-    saved = store.remember(req.category, req.fact_key, req.fact_value)
+    cfg=_live_settings()
+    if owner_voice.enabled(cfg):
+        if not x_owner_pin:
+            raise HTTPException(428,"তথ্য সেভ করতে মালিকের PIN দিন।")
+        confirm_sensitive(x_owner_pin)
+    store = AssistantMemoryStore(cfg.db_path)
+    try:
+        saved = store.remember(req.category, req.fact_key, req.fact_value)
+    except ValueError as exc:
+        raise HTTPException(409,str(exc)) from None
     return {"status": "saved", "fact": saved}
 
 
+def confirm_sensitive(x_owner_pin: str = Header("")):
+    try:
+        owner_voice.require_action(_live_settings(),x_owner_pin)
+    except owner_voice.OwnerRequired as exc:
+        raise HTTPException(403,str(exc)) from None
+
+
 @app.delete("/voice/memory/{fact_id}")
-def delete_memory_fact(fact_id: int) -> dict[str, Any]:
+def delete_memory_fact(fact_id: int, x_owner_pin: str = Header("")) -> dict[str, Any]:
+    confirm_sensitive(x_owner_pin)
     """Delete a saved memory fact by ID."""
     from modules.memory_store import AssistantMemoryStore
 
-    store = AssistantMemoryStore(settings.db_path)
+    store = AssistantMemoryStore(_live_settings().db_path)
     store.delete_fact(fact_id)
     return {"status": "deleted", "id": fact_id}
 
@@ -284,7 +325,7 @@ def list_reminders(status: str = "pending") -> dict[str, Any]:
     """List smart reminders from SQLite (pending or all)."""
     from modules.reminders_store import ReminderStore
 
-    store = ReminderStore(settings.db_path)
+    store = ReminderStore(_live_settings().db_path)
     items = store.list_reminders(status=status, limit=50)
     return {"reminders": items, "pending_count": len([r for r in items if r.get("status") == "pending"])}
 
@@ -294,7 +335,7 @@ def create_reminder(req: ReminderCreateRequest) -> dict[str, Any]:
     """Create a new smart reminder from UI or external automation."""
     from modules.reminders_store import ReminderStore
 
-    store = ReminderStore(settings.db_path)
+    store = ReminderStore(_live_settings().db_path)
     saved = store.add_reminder(
         title=req.title,
         due_at=req.due_at,
@@ -309,17 +350,18 @@ def complete_reminder_api(reminder_id: int) -> dict[str, Any]:
     """Mark a reminder as completed."""
     from modules.reminders_store import ReminderStore
 
-    store = ReminderStore(settings.db_path)
+    store = ReminderStore(_live_settings().db_path)
     store.mark_done(reminder_id)
     return {"status": "done", "id": reminder_id}
 
 
 @app.delete("/voice/reminders/{reminder_id}")
-def delete_reminder_api(reminder_id: int) -> dict[str, Any]:
+def delete_reminder_api(reminder_id: int, x_owner_pin: str = Header("")) -> dict[str, Any]:
+    confirm_sensitive(x_owner_pin)
     """Delete a reminder by ID."""
     from modules.reminders_store import ReminderStore
 
-    store = ReminderStore(settings.db_path)
+    store = ReminderStore(_live_settings().db_path)
     store.delete_reminder(reminder_id)
     return {"status": "deleted", "id": reminder_id}
 
@@ -329,20 +371,25 @@ def check_due_reminders(req: BriefingRequest) -> dict[str, Any]:
     """Proactive poller: returns spoken Bangladeshi Bangla alerts for any newly due reminders."""
     from modules.reminders_store import ReminderStore
 
-    store = ReminderStore(settings.db_path)
+    store = ReminderStore(_live_settings().db_path)
     due_items = store.get_due_unnotified()
     if not due_items:
         return {"alerts": []}
 
     agent = _get_agent()
     alerts: list[dict[str, Any]] = []
-    for item in due_items:
-        store.mark_notified(int(item["id"]))
-        alert_text, audio_b64 = agent.synthesize_reminder_alert(
-            item,
-            voice_override=req.voice,
-            rate=req.rate,
-        )
+    for item in due_items[:3]:
+        with store.spoken_alert(item["id"]) as token:
+            if not token:
+                continue
+            try:
+                alert_text, audio_b64 = agent.synthesize_reminder_alert(
+                    item,voice_override=req.voice,rate=req.rate)
+            except Exception:
+                logger.warning("Reminder synthesis unavailable for id=%s",item["id"])
+                continue
+            if not store.mark_notified(item["id"],token):
+                continue
         alerts.append(
             {
                 "id": item["id"],
@@ -367,7 +414,7 @@ def voice_daily_briefing(req: BriefingRequest) -> dict[str, Any]:
         logger.exception("Daily briefing failed: %s", exc)
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
-    history.append({"user": result.transcript, "assistant": result.reply_text})
+    history.append(history_item(result.transcript,result.reply_text,result.actions_triggered))
     _SESSION_HISTORY[req.session_id] = history[-10:]
 
     audio_b64 = ""
@@ -493,7 +540,8 @@ def send_action_to_telegram(deliverable_id: int) -> dict[str, Any]:
 
 
 @app.delete("/voice/actions/{deliverable_id}")
-def delete_executive_action(deliverable_id: int) -> dict[str, Any]:
+def delete_executive_action(deliverable_id: int, x_owner_pin: str = Header("")) -> dict[str, Any]:
+    confirm_sensitive(x_owner_pin)
     """Delete a saved executive deliverable."""
     from modules.executive_actions import ExecutiveActionEngine
 
@@ -523,7 +571,8 @@ def add_spy_channel(req: CompetitorCreateRequest) -> dict[str, Any]:
 
 
 @app.delete("/spy/channels/{comp_id}")
-def delete_spy_channel(comp_id: int) -> dict[str, Any]:
+def delete_spy_channel(comp_id: int, x_owner_pin: str = Header("")) -> dict[str, Any]:
+    confirm_sensitive(x_owner_pin)
     from modules.trend_spy import TrendSpyEngine
 
     TrendSpyEngine(settings=_live_settings()).delete_competitor(comp_id)
@@ -607,7 +656,8 @@ def api_integrations_health() -> dict[str, Any]:
 
 
 @app.post("/publish/instagram")
-def api_publish_instagram(req: InstagramPublishRequest) -> dict[str, Any]:
+def api_publish_instagram(req: InstagramPublishRequest, x_owner_pin: str = Header("")) -> dict[str, Any]:
+    confirm_sensitive(x_owner_pin)
     from modules.multi_publisher import MultiPlatformEngine
 
     return MultiPlatformEngine(settings=_live_settings()).publish_instagram_reel(
@@ -619,7 +669,8 @@ def api_publish_instagram(req: InstagramPublishRequest) -> dict[str, Any]:
 
 
 @app.post("/publish/tiktok")
-def api_publish_tiktok(req: TikTokPublishRequest) -> dict[str, Any]:
+def api_publish_tiktok(req: TikTokPublishRequest, x_owner_pin: str = Header("")) -> dict[str, Any]:
+    confirm_sensitive(x_owner_pin)
     from modules.multi_publisher import MultiPlatformEngine
 
     return MultiPlatformEngine(settings=_live_settings()).publish_tiktok_video(
@@ -637,7 +688,8 @@ def api_list_whatsapp_leads() -> dict[str, Any]:
 
 
 @app.post("/whatsapp/send")
-def api_send_whatsapp(req: WhatsAppSendRequest) -> dict[str, Any]:
+def api_send_whatsapp(req: WhatsAppSendRequest, x_owner_pin: str = Header("")) -> dict[str, Any]:
+    confirm_sensitive(x_owner_pin)
     from modules.multi_publisher import MultiPlatformEngine
 
     return MultiPlatformEngine(settings=_live_settings()).send_whatsapp_message(req.to_phone, req.text)
@@ -717,7 +769,8 @@ def api_add_ledger(req: LedgerEntryRequest) -> dict[str, Any]:
 
 
 @app.delete("/reports/ledger/{entry_id}")
-def api_delete_ledger(entry_id: int) -> dict[str, Any]:
+def api_delete_ledger(entry_id: int, x_owner_pin: str = Header("")) -> dict[str, Any]:
+    confirm_sensitive(x_owner_pin)
     from modules.weekly_report import WeeklyReportEngine
 
     WeeklyReportEngine(settings=_live_settings()).delete_entry(entry_id)
@@ -725,7 +778,9 @@ def api_delete_ledger(entry_id: int) -> dict[str, Any]:
 
 
 @app.post("/reports/weekly/generate")
-def api_generate_weekly_report(req: WeeklyReportRequest) -> dict[str, Any]:
+def api_generate_weekly_report(req: WeeklyReportRequest, x_owner_pin: str = Header("")) -> dict[str, Any]:
+    if req.send_telegram:
+        confirm_sensitive(x_owner_pin)
     from modules.weekly_report import WeeklyReportEngine
 
     return WeeklyReportEngine(settings=_live_settings()).generate_weekly_report(
@@ -787,7 +842,8 @@ def api_add_knowledge(req: KnowledgeDocRequest) -> dict[str, Any]:
 
 
 @app.delete("/knowledge/{doc_id}")
-def api_delete_knowledge(doc_id: int) -> dict[str, Any]:
+def api_delete_knowledge(doc_id: int, x_owner_pin: str = Header("")) -> dict[str, Any]:
+    confirm_sensitive(x_owner_pin)
     from modules.knowledge_rag import BusinessKnowledgeRAG
 
     BusinessKnowledgeRAG(_live_settings()).delete_document(doc_id)
@@ -1023,7 +1079,7 @@ async def voice_chat_vision(
         logger.exception("Vision analysis failed: %s", exc)
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
-    history.append({"user": result.transcript, "assistant": result.reply_text})
+    history.append(history_item(result.transcript,result.reply_text,result.actions_triggered))
     _SESSION_HISTORY[session_id] = history[-10:]
 
     audio_b64 = ""
@@ -1041,7 +1097,7 @@ async def voice_chat_vision(
 
 @app.get("/voice/health")
 def voice_health() -> dict[str, Any]:
-    return {"status": "ok"}
+    return {"status": "ok", "speaker_guard": 1, "smart_voice": 1}
 
 
 @app.post("/voice/chat")
@@ -1050,12 +1106,11 @@ async def voice_chat(
     session_id: str = Form(default="default"),
     voice: str = Form(default="bn-BD-NabanitaNeural"),
     rate: str = Form(default="+8%"),
+    owner_pin: str = Form(default=""),
+    proof: UploadFile | None = File(default=None),
 ) -> dict[str, Any]:
     """Transcribe audio, execute tools, synthesize studio Bangla reply, and return JSON + latency_ms."""
-    audio_bytes = await audio.read()
-    if not audio_bytes:
-        raise HTTPException(status_code=400, detail="Uploaded audio file is empty.")
-
+    audio_bytes = await _check_speaker(audio, owner_pin, proof)
     mime_type = audio.content_type or "audio/wav"
     history = _SESSION_HISTORY.get(session_id, [])
 
@@ -1073,7 +1128,7 @@ async def voice_chat(
         logger.exception("Voice chat processing failed: %s", exc)
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
-    history.append({"user": result.transcript, "assistant": result.reply_text})
+    history.append(history_item(result.transcript,result.reply_text,result.actions_triggered))
     _SESSION_HISTORY[session_id] = history[-10:]
 
     audio_url: str | None = None

@@ -3,10 +3,7 @@ from modules import access
 
 
 def require_admin():
-    if access.local_skip_auth():
-        st.session_state["_admin"] = "local-dev"
-        return
-    if hasattr(access, "local_request") and access.local_request(st.context.ip_address, st.context.headers):
+    if access.local_request(st.context.ip_address, st.context.headers):
         st.session_state["_admin"] = "local-dev"
         return
     token = st.session_state.get("_admin")
@@ -26,7 +23,7 @@ def require_admin():
 def _login_form():
     st.subheader("Admin sign in")
     if not access.configured():
-        st.info("প্রথমবার লগইনের আগে সার্ভারের টার্মিনালে অ্যাডমিন তৈরি করুন।")
+        st.info("Mac-এ Restart.command চালিয়ে প্রথমবার অ্যাডমিন পাসওয়ার্ড সেট করুন। অথবা প্রজেক্টের টার্মিনালে নিচের কমান্ডটি চালান।")
         st.code(".venv/bin/python -m modules.access setup", language="bash")
         st.button("Check setup")
         st.stop()

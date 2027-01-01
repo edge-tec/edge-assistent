@@ -131,3 +131,53 @@ class OperationsTest(unittest.TestCase):
         self.assertAlmostEqual(rows["test"]["estimated_usd"],0.000014)
         self.assertIsNone(rows["unknown"]["estimated_usd"])
         self.assertEqual(rows["unknown"]["unpriced"],1)
+
+    def test_damaged_snapshot_and_retention(self):
+        from modules.snapshots import verified
+        damaged=self.ops.backup()
+        self.assertTrue(verified(damaged))
+        damaged.write_bytes(b"broken")
+        self.assertEqual(self.ops.health()["last_backup"],0)
+        self.ops.daily_backup()
+        self.assertTrue(verified(self.ops.latest_verified()))
+        for _ in range(7):
+            self.ops.backup()
+        self.assertEqual(sum(map(verified,self.ops.snapshots())),7)
+        self.assertTrue(damaged.exists())
+
+    def test_safe_restore(self):
+        from modules.snapshots import recover_copy,verified
+        source=self.ops.backup()
+        target=self.root/"restored.db"
+        sidecar=self.root/"restored.db-wal"
+        sidecar.touch()
+        with self.assertRaises(FileExistsError):
+            recover_copy(source,target)
+        sidecar.unlink()
+        recover_copy(source,target)
+        self.assertTrue(verified(target))
+        with self.assertRaises(FileExistsError):
+            recover_copy(source,self.cfg.db_path)
+        invalid=self.root/"empty.sqlite"
+        invalid.touch()
+        self.assertFalse(verified(invalid))
+        with self.assertRaises(ValueError):
+            recover_copy(invalid,self.root/"bad.db")
+
+    def test_hostvra_rejects_skip_auth_before_launch(self):
+        import start_hostvra
+        with patch.dict(os.environ,LOCAL_SKIP_AUTH="true"), patch("start_hostvra.subprocess.Popen") as start:
+            self.assertEqual(start_hostvra.main(),1)
+            start.assert_not_called()
+
+    def test_local_limit_preserves_attempt(self):
+        from modules.api_quota import BudgetExceeded
+        self.ops.enqueue("script","test")
+        def wait(job):
+            raise BudgetExceeded(120)
+        start=time.time()
+        self.ops.process_one(wait)
+        row=self.ops.jobs()[0]
+        self.assertEqual((row["status"],row["tries"]),("retry",0))
+        self.assertGreaterEqual(row["due"],start+120)
+        self.assertIsNone(self.ops.claim())

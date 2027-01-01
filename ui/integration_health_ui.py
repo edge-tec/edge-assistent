@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from html import escape
 from typing import Callable
 
 import streamlit as st
@@ -18,7 +19,7 @@ def _status_badge_html(status: str) -> str:
     st_key = (status or "").strip().lower()
     if st_key == "connected":
         return "<span style='display:inline-flex;align-items:center;gap:5px;padding:3px 10px;border-radius:999px;font-size:0.75rem;font-weight:700;background:#DCFCE7;color:#15803D;'>🟢 Connected</span>"
-    if st_key == "unverified":
+    if st_key in ("unverified","timeout","network_error","invalid_response"):
         return "<span style='display:inline-flex;align-items:center;gap:5px;padding:3px 10px;border-radius:999px;font-size:0.75rem;font-weight:700;background:#FEF9C3;color:#A16207;'>🟡 Unverified</span>"
     if st_key in ("rate_limited", "quota_limited"):
         return "<span style='display:inline-flex;align-items:center;gap:5px;padding:3px 10px;border-radius:999px;font-size:0.75rem;font-weight:700;background:#FFEDD5;color:#C2410C;'>🟠 Rate Limited</span>"
@@ -38,15 +39,16 @@ def render_integration_health_dashboard(
     with hdr1:
         st.subheader("🛡️ Integration Health Dashboard")
         st.caption(
-            "এক ক্লিকে সব API টেস্ট, লাইভ Connected/Disconnected ইন্ডিকেটর, কোটা ও এরর মনিটরিং, অটোমেটিক রিট্রাই/ফলব্যাক, YouTube OAuth উইজার্ড এবং বাংলা ভয়েস ক্লোন প্রিভিউ।"
+            "লাইভ পরীক্ষায় Gemini টেক্সট তৈরির কোটা ব্যবহার হতে পারে। লাইভ Connected/Disconnected ইন্ডিকেটর, কোটা ও এরর মনিটরিং, অটোমেটিক রিট্রাই/ফলব্যাক, YouTube OAuth উইজার্ড এবং বাংলা ভয়েস ক্লোন প্রিভিউ।"
         )
+    summary = None
     with hdr2:
         if st.button("⚡ One-Click Test All APIs", type="primary", use_container_width=True, key="ih_test_all_btn"):
-            with st.spinner("সব ১০টি API লাইভ টেস্ট করা হচ্ছে..."):
-                st.session_state["ih_summary"] = engine.test_all_apis()
-            st.success("✅ সব API-এর লাইভ স্ট্যাটাস আপডেট হয়েছে!")
+            with st.spinner("সংযোগ পরীক্ষা হচ্ছে…"):
+                summary = engine.test_all_apis()
+            st.success("✅ পরীক্ষা শেষ হয়েছে। প্রতিটি সেবার ফল নিচে দেখুন।")
 
-    summary = st.session_state.get("ih_summary") or engine.get_saved_snapshots()
+    summary = summary or engine.get_saved_snapshots()
     telemetry = engine.get_quota_and_error_report()
 
     # KPI Row (Exact 5-Tier Status Counts)
@@ -86,6 +88,10 @@ def render_integration_health_dashboard(
     # ------------------------------------------------------------------
     with sub_live:
         services = summary.get("services") or []
+        if not summary.get("checked_at"):
+            st.info("সাম্প্রতিক পরীক্ষা নেই। ফল দেখতে One-Click Test All APIs চাপুন।")
+        else:
+            st.caption("শেষ পরীক্ষার ফল · " + str(services[0].get("checked_at","")))
         cols = st.columns(2)
         for idx, svc in enumerate(services):
             with cols[idx % 2]:
@@ -94,11 +100,11 @@ def render_integration_health_dashboard(
                     lat = f"{svc['latency_ms']} ms" if svc["latency_ms"] else "—"
                     st.markdown(
                         f"<div style='display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;'>"
-                        f"<strong style='font-size:0.95rem;'>{svc['label']}</strong>"
+                        f"<strong style='font-size:0.95rem;'>{escape(svc['label'])}</strong>"
                         f"{badge}"
                         f"</div>"
-                        f"<div style='font-size:0.83rem;color:var(--text-soft);margin-bottom:4px;'>{svc['detail']}</div>"
-                        f"<div style='font-size:0.75rem;color:var(--text-muted);'>⏱️ {lat} · 🔄 Fallback: <code>{svc['fallback_chain']}</code></div>",
+                        f"<div style='font-size:0.83rem;color:var(--text-soft);margin-bottom:4px;'>{escape(svc['detail'])}</div>"
+                        f"<div style='font-size:0.75rem;color:var(--text-muted);'>⏱️ {lat} · 🔄 Fallback: <code>{escape(svc['fallback_chain'])}</code></div>",
                         unsafe_allow_html=True,
                     )
 
@@ -106,19 +112,36 @@ def render_integration_health_dashboard(
     # 2. API Quota, Automatic Retry/Fallback & Error Monitoring
     # ------------------------------------------------------------------
     with sub_quota:
+        st.markdown("#### গত ২৪ ঘণ্টার API কার্যক্রম")
         q1, q2, q3 = st.columns(3)
         q1.metric("429 Quota Events", telemetry["quota_429_count"])
         q2.metric("Auto-Fallbacks Triggered", telemetry["fallback_count"])
         q3.metric("Auto-Retries Logged", telemetry["retry_count"])
 
         with st.container(border=True):
-            st.markdown("#### 🔄 সক্রিয় Automatic Retry ও Fallback চেইন")
-            st.markdown(
-                "- **AI Brain:** `gemini-3.5-flash-lite` → `gemini-2.5-flash` → `gemini-3.8-flash` → `gemini-3.6-flash` (404/429 হলে অটো সুইচ)\n"
-                "- **Stock Footage:** `Pixabay Video API` → `Pexels API` → `AI Visuals + Ken Burns Motion`\n"
-                "- **Bangla Voiceover:** `Cloned Voice` → `Gemini Studio TTS` → `Edge Bangla Neural (bn-BD-NabanitaNeural / PradeepNeural)`\n"
-                "- **YouTube Trends:** `YouTube Data API v3` → `Official YouTube Atom RSS Feed`"
-            )
+            from modules.api_quota import configure
+            st.markdown("#### Gemini অনুরোধসীমা")
+            budget=telemetry["request_budget"]
+            if budget is None:
+                st.error("ডেটাবেস থেকে অনুরোধসীমা যাচাই করা যায়নি।")
+            else:
+                st.caption("এটি অ্যাপের নিজস্ব সীমা। Google অ্যাকাউন্টের অবশিষ্ট কোটা এখানে দেখা যায় না। ০ মানে ওই সীমা বন্ধ।")
+                with st.form("local_gemini_budget"):
+                    left,right=st.columns(2)
+                    minute=left.number_input("প্রতি ৬০ সেকেন্ড",0,10000000,budget["minute_limit"],1)
+                    day=right.number_input("প্রতি ২৪ ঘণ্টা",0,10000000,budget["day_limit"],1)
+                    if st.form_submit_button("সীমা সেভ করুন"):
+                        configure(settings.db_path,minute,day)
+                        st.rerun()
+                if budget["minute_limit"] or budget["day_limit"]:
+                    st.caption(f"সীমা চালু থাকা অবস্থায় গত ৬০ সেকেন্ডে {budget['minute_used']}টি ও গত ২৪ ঘণ্টায় {budget['day_used']}টি অনুরোধ। ব্যর্থ চেষ্টা ও লাইভ পরীক্ষাও গণনা হয়।")
+                if budget["retry_seconds"]:
+                    st.warning(f"স্থানীয় সীমা পূর্ণ। পরবর্তী সুযোগ প্রায় {budget['retry_seconds']} সেকেন্ড পরে।")
+            st.markdown("#### Gemini মডেল ব্যবহারের ক্রম")
+            st.dataframe(telemetry["model_routes"],hide_index=True,width="stretch")
+            st.caption("Eligible মানে চেষ্টা করা যাবে। সংযোগ যাচাই করতে Live API Status দেখুন।")
+            if st.button("অবস্থা আপডেট করুন",key="quota_refresh"):
+                st.rerun()
 
         ev_col, log_col = st.columns(2)
         with ev_col:
@@ -128,10 +151,10 @@ def render_integration_health_dashboard(
                 for ev in events[:12]:
                     st.caption(f"• `[{ev['event_type'].upper()}]` **{ev['service']}** — {ev['detail']} *({ev['created_at']})*")
             else:
-                st.success("কোনো API কোটা বা রিট্রাই সমস্যা নেই — সবকিছু স্মুথ চলছে!")
+                st.caption("সাম্প্রতিক রিট্রাই ইভেন্ট নেই। SDK কলের ব্যর্থতার কারণ System & Jobs-এ দেখুন।")
 
         with log_col:
-            st.markdown("#### 🚨 সাম্প্রতিক সিস্টেম এরর (`logs/app.log`)")
+            st.markdown("#### 🚨 সাম্প্রতিক ত্রুটির ধরন")
             log_errs = telemetry.get("recent_log_errors") or []
             if log_errs:
                 st.code("\n".join(log_errs[:10]), language="text")
@@ -143,15 +166,15 @@ def render_integration_health_dashboard(
     # ------------------------------------------------------------------
     with sub_yt:
         yt_info = inspect_youtube_connection(settings, live_check=False)
-        has_secret = settings.youtube_client_secrets_file.exists()
-        has_oauth = bool(yt_info.get("oauth_connected"))
+        has_secret = yt_info["oauth_client"]["configured"]
+        has_oauth = bool(yt_info.get("oauth_configured"))
         scopes = yt_info.get("scopes") or {}
 
         s1, s2, s3 = st.columns(3)
         s1.metric("Step 1 · OAuth JSON", "✅ Ready" if has_secret else "⏳ Pending")
-        s2.metric("Step 2 · Google Sign-In", "✅ Connected" if has_oauth else "⏳ Not Connected")
+        s2.metric("Step 2 · Google Sign-In", "Token saved" if has_oauth else "⏳ Pending")
         s3.metric(
-            "Step 3 · Active Scopes",
+            "Step 3 · Saved Scopes",
             f"{sum(1 for v in scopes.values() if v)}/3 OK" if scopes else ("3/3 OK" if has_oauth else "0/3"),
         )
         render_youtube_connect_hub(settings=settings, save_env_fn=save_env_fn)
@@ -187,21 +210,22 @@ def render_integration_health_dashboard(
         )
 
         if st.button("🎙️ বাংলা ভয়েস প্রিভিউ শুনুন", type="primary", use_container_width=True, key="ih_voice_preview_btn"):
-            with st.spinner("বাংলা ভয়েস প্রিভিউ তৈরি হচ্ছে..."):
-                res = engine.preview_bangla_voice(
-                    text=sample_text,
-                    voice_choice=sel_neural,
-                    cloned_profile_name=sel_clone,
-                    rate=sel_rate,
-                )
-            st.session_state["ih_last_voice_preview"] = res
+            st.session_state.pop("ih_last_voice_preview", None)
+            try:
+                with st.spinner("বাংলা ভয়েস প্রিভিউ তৈরি হচ্ছে..."):
+                    st.session_state["ih_last_voice_preview"] = engine.preview_bangla_voice(
+                        text=sample_text, voice_choice=sel_neural, cloned_profile_name=sel_clone, rate=sel_rate)
+            except Exception:
+                st.error("প্রিভিউ তৈরি হয়নি। ভয়েস প্রোফাইল, API কোটা ও নেটওয়ার্ক পরীক্ষা করুন।")
 
         if st.session_state.get("ih_last_voice_preview"):
             vp = st.session_state["ih_last_voice_preview"]
             ap = Path(vp["audio_path"])
             if ap.exists():
                 fb_note = " (Auto-fallback ব্যবহৃত হয়েছে)" if vp.get("fallback_used") else ""
-                st.success(f"✅ ইঞ্জিন: **{vp['engine_used']}**{fb_note} · সময়: `{vp['latency_ms']} ms`")
+                if vp.get("fallback_used"):
+                    st.warning("নির্বাচিত ক্লোন ব্যবহার করা যায়নি। নিচের অডিওটি বিকল্প কণ্ঠে তৈরি।")
+                st.info(f"ইঞ্জিন: **{vp['engine_used']}**{fb_note} · সময়: `{vp['latency_ms']} ms`")
                 st.audio(ap.read_bytes(), format=vp.get("mime", "audio/mpeg"))
                 st.download_button(
                     "📥 প্রিভিউ অডিও ডাউনলোড",

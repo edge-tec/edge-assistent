@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 
 from config.settings import Settings
 from database.db import VideoBrainDB
@@ -30,6 +30,7 @@ class ScriptScene(BaseModel):
 class GeneratedScript(BaseModel):
     """Complete structured video script with YouTube/Facebook SEO pack."""
 
+    _skills: list[dict] = PrivateAttr(default_factory=list)
     title: str = Field(..., min_length=5, description="Primary high-CTR video title.")
     viral_titles: list[str] = Field(
         default_factory=list,
@@ -88,7 +89,7 @@ class ScriptGenerator:
         system_lines = [
             f"You are an expert viral scriptwriter and visual director for a '{self._settings.channel_niche}' channel.",
             f"Write natural, high-retention spoken scripts in {self._settings.content_language}.",
-            "Always keep visual_query and fallback_query strictly in English for Pexels/Pixabay search.",
+            "For each scene, identify the concrete subject and visible action from the narration. Use distinct stock search phrases and avoid generic filler footage. Always keep visual_query and fallback_query strictly in English for Pexels/Pixabay search.",
         ]
 
         from modules.video_checks import retention
@@ -128,18 +129,23 @@ class ScriptGenerator:
             f"- Include 3 viral_titles, SEO tags, hashtags, and a vivid English thumbnail_prompt.\n"
         )
 
-        from modules.video_skills import selected
-        skill = selected(self._settings)
-        if skill:
-            system_lines.append("Apply the selected creative style to the narration and visual direction. "
-                                "Return only the required structured video script. Keep queries usable for stock search.")
-            prompt += "\n" + skill.context()
+        from modules.video_skills import resolve
+        from modules.skill_learning import examples,guidance
+        skills = resolve(self._settings,topic)
+        if skills:
+            system_lines.append("Combine the creative references in order. The first sets the structure. "
+                "Additional references refine voice and shots. The requested language, topic, timing and schema take priority.")
+            for i,skill in enumerate(skills,1):
+                prompt += f"\nReference {i}\n"+skill.context()
+        profile = "reels" if fmt=="short" and self._settings.video_profile=="reels" else fmt
+        prompt += examples(self._settings.db_path,profile)+guidance(self._settings,fmt)
         script = self._brain.generate_structured(
             prompt=prompt,
             schema=GeneratedScript,
             system_instruction="\n".join(system_lines),
             temperature=0.7,
         )
+        script._skills = [dict(key=p.key,name=p.name,revision=p.revision) for p in skills]
         script.format = fmt
         if not script.hook_text and script.scenes:
             script.hook_text = script.scenes[0].narration

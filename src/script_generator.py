@@ -7,6 +7,7 @@ import time
 
 from google import genai
 from modules.meter import measured
+from modules import api_quota, gemini_limits
 from google.genai import types
 
 from src.models import VideoFormat, VideoScript
@@ -105,7 +106,7 @@ class ScriptGenerator:
         )
 
         last_err: Exception | None = None
-        for model_name in self._candidate_models():
+        for index,model_name in enumerate(self._candidate_models()):
             for attempt in range(1, max_retries + 1):
                 try:
                     logger.info(
@@ -116,6 +117,7 @@ class ScriptGenerator:
                         max_retries,
                     )
                     response = measured(self._client.models.generate_content, _key=self._quota_key,
+                        _route="retry" if attempt>1 else "fallback" if index else "",
                         model=model_name,
                         contents=prompt,
                         config=types.GenerateContentConfig(
@@ -136,20 +138,24 @@ class ScriptGenerator:
                         model_name,
                     )
                     return script
+                except (api_quota.BudgetExceeded,api_quota.BudgetUnavailable):
+                    raise
                 except Exception as exc:
                     last_err = exc
-                    err_str = str(exc)
+                    cause = gemini_limits.category(exc)
                     logger.warning(
                         "Script generation failed with %s (attempt %d/%d): %s",
                         model_name,
                         attempt,
                         max_retries,
-                        exc,
+                        cause,
                     )
                     # If model is unavailable/404, skip retries and move immediately to next fallback model.
-                    if "404" in err_str or "NOT_FOUND" in err_str or "429" in err_str:
+                    if cause.startswith("http_4") and cause not in ("http_404","http_408"):
+                        raise RuntimeError(f"Script generation rejected ({cause})") from None
+                    if cause in ("http_404","quota_429") or gemini_limits.transient(exc):
                         break
                     if attempt < max_retries:
                         time.sleep(2**attempt)
 
-        raise RuntimeError(f"Script generation failed across all models: {last_err}")
+        raise RuntimeError(f"Script generation failed across all models: {gemini_limits.category(last_err)}")

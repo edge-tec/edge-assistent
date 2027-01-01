@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+import json
+import math
 from pathlib import Path
 
 from src.models import SceneAsset
@@ -66,6 +68,29 @@ def _escape_ass_text(text: str) -> str:
     return text.replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}")
 
 
+def speech_marks(asset):
+    """Match Edge word offsets in 100 ns units, or fall back to scene timing."""
+    try:
+        rows = Path(str(asset.audio_path)+".words").read_text(encoding="utf8").splitlines()
+        stamps = []
+        for line in rows:
+            row = json.loads(line)
+            if row.get("type")!="WordBoundary":
+                continue
+            start = row["offset"]/10_000_000
+            end = min(asset.audio_duration,start+row["duration"]/10_000_000)
+            if not (math.isfinite(start) and 0<=start<end) or (stamps and stamps[-1][0]>=start):
+                return []
+            if stamps:
+                stamps[-1][1] = min(stamps[-1][1],start)
+            stamps.append([start,end])
+        if len(stamps)==len(asset.scene.narration.split()):
+            return stamps
+    except (OSError,ValueError,KeyError,TypeError,AttributeError,OverflowError):
+        pass
+    return []
+
+
 def generate_srt(
     scene_assets: list[SceneAsset],
     output_path: Path,
@@ -78,12 +103,14 @@ def generate_srt(
     cursor = 0.0
 
     for asset in scene_assets:
-        scene_dur = max(0.5, asset.audio_duration)
+        scene_dur = asset.audio_duration
         chunks = _split_caption_chunks(asset.scene.narration, max_chars=max_chars_per_cue)
         if not chunks:
             cursor += scene_dur
             continue
 
+        marks = speech_marks(asset)
+        word_idx = 0
         total_chars = sum(max(1, len(c)) for c in chunks)
         scene_cursor = cursor
 
@@ -92,7 +119,11 @@ def generate_srt(
             cue_dur = scene_dur * weight
             start = scene_cursor
             end = (cursor + scene_dur) if idx == len(chunks) - 1 else (scene_cursor + cue_dur)
-            display_end = max(start + 0.15, end - 0.04)
+            if marks:
+                start = cursor + marks[word_idx][0]
+                word_idx += len(chunk.split())
+                end = cursor + marks[word_idx-1][1]
+            display_end = end
 
             entries.append(
                 f"{cue_index}\n"
@@ -155,7 +186,7 @@ def generate_viral_ass(
     cursor = 0.0
 
     for asset in scene_assets:
-        scene_dur = max(0.5, asset.audio_duration)
+        scene_dur = asset.audio_duration
         words = " ".join(asset.scene.narration.strip().split()).split()
         if not words:
             cursor += scene_dur
@@ -172,6 +203,10 @@ def generate_viral_ass(
             w_end = (cursor + scene_dur) if i == len(words) - 1 else (w_cursor + dur)
             word_spans.append((word, w_cursor, w_end))
             w_cursor = w_end
+
+        marks = speech_marks(asset)
+        if marks:
+            word_spans = [(w,cursor+a,cursor+b) for w,(a,b) in zip(words,marks)]
 
         # Group into punchy 2-4 word display chunks
         for g_start in range(0, len(word_spans), words_per_group):

@@ -166,7 +166,7 @@ def stamp(t):
     return f"{h:02}:{m:02}:{s:02},{ms:03}"
 
 
-def render(cfg,pack,shots,lines,wide,voice=None,cues=None,progress=None,*,title="",topic=""):
+def render(cfg,pack,shots,lines,wide,voice=None,cues=None,progress=None,*,title="",topic="",skills=None):
     from modules.media_engine import ClonedOrEdgeTTSProvider
     from modules.video_checks import VideoLibrary
     if not shots or len(shots)!=len(lines) or len(lines)>32 or (cues and len(cues)<len(lines)):
@@ -232,8 +232,9 @@ def render(cfg,pack,shots,lines,wide,voice=None,cues=None,progress=None,*,title=
         dest.mkdir()
         for name in ("film.mp4","subtitles.srt"):
             shutil.move(root/name,dest/name)
-        (dest/"storyboard.json").write_text(json.dumps({"title":title,"topic":topic,"skill":pack.name,"revision":pack.revision,
+        trace=skills or [dict(key=pack.key,name=pack.name,revision=pack.revision)]
+        (dest/"storyboard.json").write_text(json.dumps({"title":title,"topic":topic,"skills":trace,"skill":pack.name,"revision":pack.revision,
             "lines":lines,"starts":starts,"shots":[s.model_dump() for s in shots]},ensure_ascii=False,indent=2))
-        VideoLibrary(cfg).scan(dest/"film.mp4",{"skill":pack.name,"revision":pack.revision,"voice":"uploaded" if voice else "synthesized",
+        VideoLibrary(cfg).scan(dest/"film.mp4",{"skills":trace,"skill":pack.name,"revision":pack.revision,"voice":"uploaded" if voice else "synthesized",
             "scene_seconds":[b-a for a,b in zip(starts,starts[1:]+[total])],"missing_visuals":0,"stock":[]})
         return dest

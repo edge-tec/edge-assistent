@@ -326,7 +326,7 @@ class ToLet24FacebookAssistant:
     ) -> None:
         self._api_key = (api_key or os.getenv("GEMINI_API_KEY", "")).strip()
         self._model = (model or os.getenv("GEMINI_MODEL", "gemini-2.5-flash")).strip()
-        self._client = genai.Client(api_key=self._api_key) if self._api_key else None
+        self._client = genai.Client(api_key=self._api_key, http_options={"timeout":25000,"retry_options":{"attempts":1}}) if self._api_key else None
         self._tolet = ToLet24Client(
             base_url=base_url or os.getenv("TOLET24_API_BASE", "http://localhost:4000"),
             api_key=tolet24_api_key or os.getenv("TOLET24_API_KEY", ""),
@@ -399,7 +399,8 @@ class ToLet24FacebookAssistant:
         prompt = f"Channel: {channel_hint}\nSender: {author}\nUser message: {cleaned}"
 
         try:
-            resp = self._client.models.generate_content(
+            from modules.meter import measured
+            resp = measured(self._client.models.generate_content, _key=self._api_key,
                 model=self._model,
                 contents=prompt,
                 config=types.GenerateContentConfig(

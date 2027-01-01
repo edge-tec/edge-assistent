@@ -388,10 +388,10 @@ if active_page == "studio":
         key="studio_topic", placeholder="যেমন: পাইথন অটোমেশনের ৫টি দারুণ ট্রিক",
     )
 
-    if skill_key=="@auto" and custom_topic.strip():
+    if skill_key and custom_topic.strip():
         from modules.video_skills import selected
         match = selected(replace(settings,video_skill=skill_key),custom_topic)
-        st.caption("Auto · "+(match.name if match else "Standard"))
+        st.caption("নির্বাচিত স্কিল · "+(match.name if match else "Standard"))
     exports(settings)
     profile = st.radio("Target format", ["short","reels","long"], horizontal=True,
         format_func=lambda f: {"short":"Shorts · 9:16 · 45–60s", "reels":"Reels · 9:16 · 20–35s",
@@ -424,7 +424,7 @@ if active_page == "studio":
         else:
             with st.spinner("Generating editable script + YouTube SEO pack..."):
                 try:
-                    brain = GeminiBrain(settings.gemini_api_key, settings.gemini_model)
+                    brain = GeminiBrain(settings.gemini_api_key, settings.gemini_model, db_path=settings.db_path)
                     chosen = custom_topic.strip()
                     if not chosen:
                         chosen = TopicHunter(settings, db, brain).hunt_daily_topic(studio_fmt).selected_topic
@@ -504,6 +504,8 @@ if active_page == "studio":
                 )
         valid = len(ed_scenes)==len(draft_obj.scenes) and len(ed_title.strip())>=5 and len(ed_desc.strip())>=15
         if valid:
+            from ui.skill_learning import learn_edits
+            learn_edits(settings,draft_obj,ed_title,ed_desc,ed_scenes,draft_profile)
             quality(studio_settings,ed_title,ed_scenes,draft_profile)
         else:
             st.warning("সব দৃশ্য সম্পূর্ণ করুন। শিরোনাম অন্তত ৫ ও বিবরণ অন্তত ১৫ অক্ষর হওয়া প্রয়োজন।")
@@ -521,6 +523,7 @@ if active_page == "studio":
                     format=draft_obj.format,
                     scenes=ed_scenes,
                 )
+                edited._skills = draft_obj._skills
                 with st.spinner("Rendering edited video..."):
                     try:
                         summary = run_from_script(
@@ -954,7 +957,7 @@ if active_page == "analytics":
             else:
                 with st.spinner("Running Gemini WIN/FAIL root-cause audit..."):
                     try:
-                        brain = GeminiBrain(settings.gemini_api_key, settings.gemini_model)
+                        brain = GeminiBrain(settings.gemini_api_key, settings.gemini_model, db_path=settings.db_path)
                         created = FeedbackLoop(settings, db, brain).run(min_age_hours=24)
                         st.success(f"Created {len(created)} new AI learning rule(s).")
                         st.rerun()

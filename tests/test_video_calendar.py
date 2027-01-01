@@ -31,7 +31,7 @@ class CalendarTests(unittest.TestCase):
         self.video = self.cfg.output_dir/"demo.mp4"
         self.video.parent.mkdir()
         self.video.write_bytes(b"local video")
-        self.check = {"version":4,"height":1920,"width":1080,"seconds":21,"frames":[1,2,3,4,5],
+        self.check = {"version":5,"height":1920,"width":1080,"seconds":21,"frames":[1,2,3,4,5],
                       "score":90,"warnings":[],"blockers":[]}
         with patch("modules.video_checks.inspect_video",return_value=(self.check,b"cover")):
             self.info = self.lib.scan(self.video,{"stock":[{"id":"px_75"}]})

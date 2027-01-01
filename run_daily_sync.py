@@ -27,7 +27,7 @@ def main() -> int:
         logger.error("GEMINI_API_KEY is missing. Configure it in .env before running live sync.")
         return 1
 
-    brain = GeminiBrain(api_key=settings.gemini_api_key, model=settings.gemini_model)
+    brain = GeminiBrain(api_key=settings.gemini_api_key, model=settings.gemini_model, db_path=settings.db_path)
 
     logger.info("Starting live 7-day analytics sync (YouTube Analytics v2 + Meta Graph v21.0)...")
     fetcher = AnalyticsFetcher(settings=settings, db=db)

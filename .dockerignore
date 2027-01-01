@@ -17,3 +17,11 @@ youtube_token.json
 youtube_client_secrets.json
 
 drafts/
+
+releases/
+.voice-local/
+sajin_video_project/
+generated_images/
+**/*.sqlite*
+**/*.speaker*
+**/*.backups/

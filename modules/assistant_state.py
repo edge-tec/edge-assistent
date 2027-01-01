@@ -15,6 +15,7 @@ class AssistantState(AssistantMemoryStore):
     def initialize(self):
         with self.connect() as db:
             db.executescript("""
+            CREATE TABLE IF NOT EXISTS vocabulary(term TEXT PRIMARY KEY, meaning TEXT);
             CREATE TABLE IF NOT EXISTS voice_context(
                 id INTEGER PRIMARY KEY,user TEXT,assistant TEXT,created REAL);
             CREATE TABLE IF NOT EXISTS voice_preferences(
@@ -25,6 +26,23 @@ class AssistantState(AssistantMemoryStore):
             CREATE TABLE IF NOT EXISTS voice_approvals(
                 id TEXT PRIMARY KEY,kind TEXT,payload TEXT,expires REAL);
             """)
+
+    def vocabulary(self):
+        with self.connect() as db:
+            return dict(db.execute("SELECT term,meaning FROM vocabulary ORDER BY term"))
+
+    def save_words(self, text):
+        words = {}
+        for line in text.splitlines():
+            if not line.strip():
+                continue
+            term, _, meaning = (part.strip() for part in line.partition("="))
+            if not term or not meaning or len(term)>60 or len(meaning)>100 or len(words)>=40:
+                raise ValueError("প্রতি লাইনে শব্দ = অর্থ লিখুন। সর্বোচ্চ ৪০টি শব্দ।")
+            words[term] = meaning
+        with self.connect() as db:
+            db.execute("DELETE FROM vocabulary")
+            db.executemany("INSERT INTO vocabulary VALUES(?,?)",words.items())
 
     def style(self):
         with self.connect() as db:
@@ -76,7 +94,7 @@ class AssistantState(AssistantMemoryStore):
         known = {t.get("assistant","")[:1200] for t in recent}
         selected = []
         for row in sorted(rows,key=score,reverse=True):
-            if row["assistant"] not in known:
+            if (not terms or score(row)) and row["assistant"] not in known:
                 selected.append(row)
                 known.add(row["assistant"])
             if len(selected) == 3:
@@ -106,18 +124,31 @@ class AssistantState(AssistantMemoryStore):
             db.execute("DELETE FROM voice_approvals WHERE expires<=?",(time.time(),))
             return [dict(r,payload=json.loads(r["payload"])) for r in db.execute("SELECT * FROM voice_approvals ORDER BY expires")]
 
-    def decide(self, key, approve, cfg):
+    @staticmethod
+    def needs_pin(kind,cfg):
+        from modules.owner_voice import enabled
+        if kind=="memory":
+            return enabled(cfg)
+        return kind in {"video","facebook","telegram","email","whatsapp"} and (not cfg.dry_run or enabled(cfg))
+
+    def decide(self, key, approve, cfg, pin=""):
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT kind,payload FROM voice_approvals WHERE id=? AND expires>?",(key,time.time())).fetchone()
             if not row:
                 raise ValueError("Expired or already handled")
+            if approve and self.needs_pin(row[0],cfg):
+                from modules.owner_voice import require_action
+                require_action(cfg,pin)
             db.execute("DELETE FROM voice_approvals WHERE id=?",(key,))
         if not approve:
             return {"status":"cancelled"}
         kind, data = row[0],json.loads(row[1])
         if data.get("dry_run",cfg.dry_run) != cfg.dry_run:
             raise ValueError("Mode changed. Request approval again.")
+        if kind == "memory":
+            AssistantMemoryStore(cfg.db_path).remember(**data)
+            return {"status":"saved"}
         if kind == "research_render":
             from modules.intelligence import Intelligence
             from modules.operations import Ops

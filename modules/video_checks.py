@@ -51,16 +51,25 @@ def inspect_video(path):
     if abs(max(width,height)/min(width,height)-16/9) > .05:
         issues.append("Outside 16:9 or 9:16")
         score -= 5
+    if audio:
+        delta = abs(float(video.get("duration") or duration)-float(audio.get("duration") or duration))
+        if delta > .4:
+            blockers.append(f"Audio and video durations differ by {delta:.2f}s")
+            score -= 20
     volume = None
     if audio:
-        check = subprocess.run([ffmpeg,"-nostdin","-hide_banner","-i",str(path),"-map","0:a:0","-t","60",
-                                "-af","volumedetect","-f","null","-"],capture_output=True,text=True,timeout=60,check=True)
+        check = subprocess.run([ffmpeg,"-nostdin","-hide_banner","-i",str(path),"-map","0:a:0",
+                                "-af","silencedetect=noise=-50dB:d=4,volumedetect","-f","null","-"],capture_output=True,text=True,timeout=max(60,duration/3),check=True)
         result = re.search(r"mean_volume: ([-.0-9]+) dB",check.stderr)
+        if "silence_start:" in check.stderr:
+            issues.append("Speech gap of at least 4 seconds. Check narration.")
+        if "max_volume: 0.0 dB" in check.stderr:
+            issues.append("Audio peaks at full scale")
         if result:
             volume = float(result[1])
     if volume is None or volume < -60:
         score -= 35
-        blockers.append("Missing, silent or unreadable audio in first minute")
+        blockers.append("Missing, silent or unreadable audio track")
     elif volume < -35 or volume > -6:
         issues.append("Check audio level")
         score -= 10
@@ -104,7 +113,7 @@ def inspect_video(path):
     alternatives = [s for s in samples if abs(s[5]-best[5])>.15 and s[3]>=9 and 12<s[4]<245
                     and (s[2]^best[2]).bit_count()>=4]
     alternate = max(alternatives,key=lambda s:s[0]+(s[2]^best[2]).bit_count()*.6,default=None)
-    return {"version":4, "_alternate":alternate[1] if alternate else None,
+    return {"version":5, "_alternate":alternate[1] if alternate else None,
             "alternate_second":round(alternate[5]*duration,2) if alternate else None,"width":width,"height":height,"fps":round(fps,2),"seconds":round(duration,2),
             "audio_db":volume,"score":max(0,score),"warnings":issues,"blockers":blockers,
             "cover_second":round(best[5]*duration,2),"frames":[s[2] for s in samples]},best[1]
@@ -162,7 +171,7 @@ class VideoLibrary:
         with self.db.connect() as db:
             old = db.execute("SELECT * FROM video_assets WHERE sha=? ORDER BY scanned DESC LIMIT 1",(sha,)).fetchone()
         previous = json.loads(old["report"]) if old else {}
-        if (previous.get("version")==4 and self.cover(sha,"A").is_file()
+        if (previous.get("version")==5 and self.cover(sha,"A").is_file()
                 and (previous.get("alternate_second") is None or self.cover(sha,"B").is_file())):
             report = previous
         else:
@@ -194,6 +203,11 @@ class VideoLibrary:
                 elif similar(report,json.loads(other["report"])):
                     near.append(other["path"])
             sources = json.loads(row["sources"])
+            from modules.studio_tools import rights_flags, repeated
+            flags = rights_flags(sources.get("stock",[]))
+            report["warnings"].extend(flags)
+            if flags and not row["evidence"]:
+                report["blockers"].append("Document stock media rights before delivery")
             identifiers = self.identifiers(row["sha"],sources)
             clip_ids = [clip["id"] for clip in sources.get("stock",[])]
             if len(clip_ids) != len(set(clip_ids)):
@@ -201,7 +215,11 @@ class VideoLibrary:
             reused = []
             if clip_ids:
                 for asset in db.execute("SELECT path,sources FROM video_assets WHERE sha<>?",(row["sha"],)):
-                    overlap = set(clip_ids).intersection(c["id"] for c in json.loads(asset["sources"]).get("stock",[]))
+                    other_clips = json.loads(asset["sources"]).get("stock",[])
+                    overlap = set(clip_ids).intersection(c["id"] for c in other_clips)
+                    prints = [c["frames"] for c in other_clips if c.get("frames")]
+                    if prints:
+                        overlap.update(c["id"] for c in sources["stock"] if repeated(c.get("frames"),prints))
                     if overlap:
                         reused.append({"path":asset["path"],"clips":sorted(overlap)})
             for item in db.execute("SELECT source,reason FROM restricted_sources"):
@@ -219,6 +237,8 @@ class VideoLibrary:
     @staticmethod
     def identifiers(sha,sources):
         ids = ["video:"+sha]
+        if sources.get("parent"):
+            ids.append("video:"+sources["parent"])
         if sources.get("music_sha"):
             ids.append("music:"+sources["music_sha"])
         ids.extend(clip["id"] for clip in sources.get("stock",[]))

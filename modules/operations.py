@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from config.settings import Settings
+from modules.snapshots import verified
 from src.ffmpeg_tools import resolve_ffmpeg
 
 logger = logging.getLogger(__name__)
@@ -26,6 +27,8 @@ CREATE TABLE IF NOT EXISTS ops_state(key TEXT PRIMARY KEY,value TEXT);
 CREATE TABLE IF NOT EXISTS ops_usage(
  id INTEGER PRIMARY KEY,at REAL,model TEXT,operation TEXT,input_tokens INTEGER,
  output_tokens INTEGER,usd REAL,failed INTEGER);
+CREATE TABLE IF NOT EXISTS ops_call_outcome(
+ usage_id INTEGER PRIMARY KEY REFERENCES ops_usage(id) ON DELETE CASCADE, reason TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS ops_period ON ops_usage(at);
 CREATE TABLE IF NOT EXISTS ops_prices(model TEXT PRIMARY KEY,input_rate REAL,output_rate REAL);
 """
@@ -136,17 +139,26 @@ class Ops:
         try:
             result = execute(job)
         except Exception as exc:
+            from modules.api_quota import BudgetExceeded
+            from modules.gemini_limits import RateLimited
             with self.db() as db:
                 stage = db.execute("SELECT status FROM ops_jobs WHERE id=?", (job["id"],)).fetchone()[0]
+                if stage=="running" and job["kind"] in ("script","video") and isinstance(exc,BudgetExceeded):
+                    db.execute("""UPDATE ops_jobs SET status='retry',tries=tries-1,error='Local quota',
+                        due=?,updated=? WHERE id=?""",(time.time()+max(1,exc.seconds),time.time(),job["id"]))
+                    return True
                 if stage=="publishing":
                     status = "review"
                 elif job["kind"]=="publish" and isinstance(exc,ValueError):
                     status = "failed"
                 else:
                     status = "retry" if job["tries"]<3 else "failed"
+                delay=30*2**(job["tries"]-1)
+                if isinstance(exc,RateLimited):
+                    delay=max(delay,exc.seconds)
                 db.execute("UPDATE ops_jobs SET status=?,error=?,due=?,updated=? WHERE id=?",
                            (status,str(exc) if job["kind"]=="publish" and type(exc) is ValueError else type(exc).__name__,
-                            time.time()+30*2**(job["tries"]-1),time.time(),job["id"]))
+                            time.time()+delay,time.time(),job["id"]))
             logger.warning("Job %s %s (%s)",job["id"],status,type(exc).__name__)
         else:
             with self.db() as db:
@@ -181,17 +193,23 @@ class Ops:
             cfg = replace(cfg,dry_run=True,video_profile=research["profile"],trend_region=research["region"],
                           content_language=research["language"],channel_niche=job["topic"])
         if resume:
-            script = GeneratedScript.model_validate_json(resume["script"])
+            stored = json.loads(resume["script"])
+            trace = stored.pop("_skills",[])
+            script = GeneratedScript.model_validate(stored)
+            script._skills = trace
             folder = resume["folder"]
         else:
-            brain = GeminiBrain(cfg.gemini_api_key,cfg.gemini_model)
+            brain = GeminiBrain(cfg.gemini_api_key,cfg.gemini_model,db_path=cfg.db_path)
             script = ScriptGenerator(cfg, VideoBrainDB(self.path),brain).generate(
                 topic=job["topic"],video_format=job["format"])
             if job["kind"] == "script":
                 return script.model_dump_json()
             folder = "job_"+str(job["id"])+"_"+uuid.uuid4().hex[:12]
             with self.db() as db:
-                db.execute("INSERT INTO video_resume VALUES(?,?,?)",(job["id"],script.model_dump_json(),folder))
+                document = json.loads(script.model_dump_json())
+                if isinstance(script._skills,list):
+                    document["_skills"]=script._skills
+                db.execute("INSERT INTO video_resume VALUES(?,?,?)",(job["id"],json.dumps(document,ensure_ascii=False),folder))
         out = run_from_script(script,job["topic"],cfg,resume_dir=cfg.output_dir/folder,
             before_publish=lambda video: self.publishing(job["id"],video))
         if out["review"] and not cfg.dry_run:
@@ -212,8 +230,14 @@ class Ops:
     def snapshots(self):
         return sorted(self.folder.glob("snapshot-*.sqlite"),reverse=True)
 
+    def latest_verified(self):
+        return next((p for p in self.snapshots() if verified(p)),None)
+
     def backup(self):
+        if self.folder.is_symlink():
+            raise RuntimeError("Refusing a linked backup directory")
         self.folder.mkdir(mode=0o700,parents=True,exist_ok=True)
+        self.folder.chmod(0o700)
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
         target = self.folder / f"snapshot-{stamp}.sqlite"
         fd, name = tempfile.mkstemp(dir=self.folder)
@@ -223,12 +247,13 @@ class Ops:
             try:
                 with self.db() as source:
                     source.backup(dest,pages=256)
-                if dest.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
-                    raise RuntimeError("Snapshot verification failed")
+                dest.execute("PRAGMA journal_mode=DELETE")
             finally:
                 dest.close()
+            if not verified(Path(name)):
+                raise RuntimeError("Snapshot verification failed")
             os.replace(name,target)
-            for old in self.snapshots()[7:]:
+            for old in [p for p in self.snapshots() if verified(p)][7:]:
                 old.unlink(missing_ok=True)
             self.state("backup_error","")
             return target
@@ -236,16 +261,16 @@ class Ops:
             Path(name).unlink(missing_ok=True)
 
     def daily_backup(self):
-        snapshots = self.snapshots()
-        if not snapshots or time.time()-snapshots[0].stat().st_mtime >= 86400:
+        latest = self.latest_verified()
+        if not latest or not 0 <= time.time()-latest.stat().st_mtime < 86400:
             self.backup()
 
     def health(self):
         with self.db() as db:
             status = dict(db.execute("SELECT key,value FROM ops_state"))
             queue = dict(db.execute("SELECT status,count(*) FROM ops_jobs GROUP BY status"))
-        snapshots = self.snapshots()
-        last = snapshots[0].stat().st_mtime if snapshots else 0
+        latest = self.latest_verified()
+        last = latest.stat().st_mtime if latest else 0
         return {"database":"ok","worker":time.time()-float(status.get("heartbeat",0))<30,
                 "ffmpeg":bool(resolve_ffmpeg()),"disk_free_gb":round(shutil.disk_usage(self.path.parent).free/1e9,2),
                 "last_backup":last,"backup_error":status.get("backup_error",""),"queue":queue}
@@ -257,14 +282,26 @@ class Ops:
         with self.db() as db:
             db.execute("INSERT OR REPLACE INTO ops_prices VALUES(?,?,?)",(model.strip(),incoming,outgoing))
 
-    def record(self, model, operation, incoming, outgoing, failed):
+    def record(self, model, operation, incoming, outgoing, failed, reason=""):
         with self.db() as db:
             rate = db.execute("SELECT input_rate,output_rate FROM ops_prices WHERE model=?",(model,)).fetchone()
             usd = None
             if rate and incoming is not None and outgoing is not None:
                 usd = (rate[0]*incoming + rate[1]*outgoing)/1_000_000
-            db.execute("INSERT INTO ops_usage(at,model,operation,input_tokens,output_tokens,usd,failed) VALUES(?,?,?,?,?,?,?)",
+            cursor = db.execute("INSERT INTO ops_usage(at,model,operation,input_tokens,output_tokens,usd,failed) VALUES(?,?,?,?,?,?,?)",
                        (time.time(),model,operation,incoming,outgoing,usd,int(failed)))
+
+            if reason:
+                db.execute("INSERT INTO ops_call_outcome VALUES(?,?)",(cursor.lastrowid,reason))
+
+    def outcomes(self, days=30):
+        with self.db() as db:
+            return [dict(row) for row in db.execute("""
+                SELECT model, operation, COALESCE(reason,'legacy_unknown') AS cause,
+                       COUNT(*) AS calls, MAX(at) AS last_seen
+                FROM ops_usage LEFT JOIN ops_call_outcome ON usage_id=ops_usage.id
+                WHERE at>=? AND (failed OR reason IS NOT NULL)
+                GROUP BY model,operation,cause ORDER BY last_seen DESC""",(time.time()-days*86400,))]
 
     def usage(self, days=30):
         with self.db() as db:

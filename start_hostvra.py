@@ -20,6 +20,10 @@ def _ensure_dirs() -> None:
 
 def main() -> int:
     load_dotenv(ROOT / ".env")
+    if os.getenv("LOCAL_SKIP_AUTH","").strip().lower() in ("1","true","yes"):
+        print("Hostvra requires LOCAL_SKIP_AUTH=false")
+        return 1
+    os.umask(0o077)
     _ensure_dirs()
 
     mode = os.getenv("APP_MODE", "all").strip().lower()

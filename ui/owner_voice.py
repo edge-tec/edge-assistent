@@ -1,0 +1,182 @@
+"""Enrollment runs on the dashboard host without sending samples to a provider."""
+import os
+import sqlite3
+import requests
+import streamlit as st
+from modules import owner_voice
+from modules.speaker_encoder import weights
+from ui.clone_recorder import record_voice
+
+
+def _owner_controls(cfg):
+    status = owner_voice.profile_status(cfg)
+    strict = status["strict"]
+    st.write("বর্তমান মোড · " + ("প্রতিবার PIN" if strict else "কণ্ঠ ও পাঁচ অঙ্কের লাইভ যাচাই অথবা PIN"))
+    if status["locked"]:
+        st.warning("বারবার ভুল PIN দেওয়া হয়েছে। সাময়িকভাবে PIN যাচাই বন্ধ আছে।")
+    with st.form("owner_policy",clear_on_submit=True):
+        choices=["কণ্ঠ ও লাইভ যাচাই চালু করুন" if strict else "প্রতিবার PIN চালু করুন"]
+        if status["learned"]:
+            choices.append("শেখানো সব নমুনা বাদ দিয়ে মূল কণ্ঠে ফিরুন")
+        choice=st.selectbox("সুরক্ষা পরিবর্তন",choices)
+        pin=st.text_input("পরিবর্তনের জন্য মালিকের PIN",type="password",max_chars=12)
+        if st.form_submit_button("পরিবর্তন নিশ্চিত করুন"):
+            if choice==choices[0]:
+                owner_voice.confirm(cfg,pin,strict=not strict)
+            else:
+                owner_voice.confirm(cfg,pin,restore=True)
+            st.rerun()
+    from modules.local_voice import REPORT_CHOICES, owner_briefing, teach_report
+    from modules.voice_shortcuts import saved_labels, forget_saved
+    shortcuts=st.session_state.setdefault("report_shortcuts",{})
+    saved=saved_labels(cfg)
+    with st.form("teach_report",clear_on_submit=True):
+        st.markdown("**নিজের বাক্যে রিপোর্ট খুলুন**")
+        st.caption("২–৫ সেকেন্ডের বাক্য বলুন, যেমন ‘আমার আজকের দৈনিক রিপোর্ট দেখাও’। প্রতি রিপোর্টে আলাদা বাক্য বলুন। একই জায়গায় আবার শেখালে আগের বাক্য বদলে যাবে।")
+        label=st.selectbox("কোন রিপোর্ট শেখাবেন",REPORT_CHOICES)
+        sample=st.audio_input("একটি আলাদা বাক্য রেকর্ড করুন",key="shortcut_sample")
+        teach_pin=st.text_input("বাক্য শেখানোর PIN",type="password",max_chars=12)
+        persist=st.checkbox("পরের সেশনেও ব্যবহার করতে কণ্ঠের প্রোফাইলে বাক্যটির শব্দের বৈশিষ্ট্য সেভ করুন।")
+        st.caption("টিক না দিলে শুধু এই সেশনে থাকবে। মূল অডিও সেভ হবে না।")
+        if st.form_submit_button("বাক্য শেখান"):
+            if sample is None:
+                st.warning("আগে বাক্যটি রেকর্ড করুন।")
+            else:
+                ref=teach_report(cfg,sample.getvalue(),teach_pin,label,persist=persist)
+                if persist:
+                    shortcuts.pop(label,None)
+                    saved=saved_labels(cfg)
+                    st.success("কণ্ঠের প্রোফাইলে সেভ হয়েছে।")
+                else:
+                    shortcuts[label]=ref
+                    st.success("এই সেশনের জন্য শেখানো হয়েছে।")
+    if saved:
+        st.caption("স্থায়ী বাক্য · "+", ".join(saved))
+        with st.form("forget_voice_shortcut",clear_on_submit=True):
+            delete_label=st.selectbox("যে স্থায়ী বাক্যটি সরাবেন",saved)
+            delete_pin=st.text_input("বাক্য মুছতে মালিকের PIN",type="password",max_chars=12)
+            if st.form_submit_button("নির্বাচিত স্থায়ী বাক্য মুছুন"):
+                forget_saved(cfg,delete_pin,delete_label)
+                st.rerun()
+    if shortcuts:
+        st.caption("এই সেশনের রিপোর্ট · "+", ".join(shortcuts))
+        if st.button("এই সেশনের বাক্যগুলো সরান"):
+            shortcuts.clear()
+            st.rerun()
+    shortcut_mode="এই সেশনের বাক্য"
+    saved_mode="স্থায়ী বাক্য"
+    with st.form("owner_briefing",clear_on_submit=True):
+        st.markdown("**অফলাইন ব্যক্তিগত রিপোর্ট**")
+        st.caption("কণ্ঠ ও PIN দুটোই লাগবে। ১–১০ সেকেন্ডে বলুন ‘এখন কী করব’, ‘আগামীকালের বুকিং দেখাও’ বা ‘দৈনিক রিপোর্ট’। অ্যাপের কম্পিউটারেই উত্তর তৈরি হবে।")
+        choice=st.selectbox("রিপোর্টের ধরন",["প্রশ্ন শুনে বুঝুন",*([saved_mode] if saved else []),*([shortcut_mode] if shortcuts else []),*REPORT_CHOICES])
+        st.caption("কথা ভুল শুনলে তালিকা থেকে সরাসরি রিপোর্ট বেছে নিন। তখন রেকর্ডিং শুধু কণ্ঠ যাচাইয়ে ব্যবহার হবে।")
+        audio=st.audio_input("রিপোর্টের প্রশ্ন",key="private_brief_audio")
+        report_pin=st.text_input("রিপোর্টের জন্য মালিকের PIN",type="password",max_chars=12)
+        submit=st.form_submit_button("রিপোর্ট দেখুন")
+    if submit:
+        if audio is None:
+            st.warning("প্রথমে প্রশ্নটি রেকর্ড করুন।")
+        else:
+            with st.spinner("কণ্ঠ ও প্রশ্ন যাচাই করছি…"):
+                text,answer=owner_briefing(cfg,audio.getvalue(),report_pin,
+                    choice if choice in REPORT_CHOICES else None,
+                    shortcuts=shortcuts if choice==shortcut_mode else None,use_saved=choice==saved_mode)
+            st.text(text)
+            st.text(answer)
+
+
+def render_owner(cfg):
+    render_personal(cfg)
+    on = owner_voice.enabled(cfg)
+    if not on:
+        st.session_state.pop("report_shortcuts",None)
+    with st.expander("কণ্ঠ সুরক্ষা · " + ("চালু" if on else "সেটআপ করুন"), icon=":material/record_voice_over:"):
+        st.caption("প্রতি বক্তব্য আগে এই কম্পিউটারে যাচাই হয়। কণ্ঠ না মিললে শুধু ওই বক্তব্যের জন্য আপনার PIN লাগবে। লাইভ কলও যাচাইসহ Hands-Free মোডে চলবে।")
+        st.warning("একই রকম কণ্ঠ বা রেকর্ড করা কথা ভুল করে মিলে যেতে পারে। বেশি সুরক্ষার জন্য প্রতিবার PIN বেছে নিন। টাইপ করা চ্যাটে এই লক প্রযোজ্য নয়।")
+        try:
+            if on:
+                _owner_controls(cfg)
+                sample = record_voice("owner_test")
+                if st.button("শুধু কণ্ঠের মিল পরীক্ষা",disabled=sample is None):
+                    if owner_voice.matches(cfg,sample.getvalue()):
+                        st.success("নিবন্ধিত কণ্ঠের সঙ্গে মিল পাওয়া গেছে।")
+                    else:
+                        st.info("যথেষ্ট মিল নেই। এই কণ্ঠে PIN লাগবে।")
+                with st.form("learn_speaker",clear_on_submit=True):
+                    st.caption("উপরের রেকর্ডারে নতুন ১০–৩০ সেকেন্ডের নমুনা দিন। মূল কণ্ঠের সঙ্গে মিললে প্রোফাইল আপডেট হবে।")
+                    learn_pin = st.text_input("শেখানোর PIN",type="password",max_chars=12)
+                    allow = st.checkbox("আমার এই নমুনা থেকে কণ্ঠের বৈশিষ্ট্য আপডেট করতে সম্মতি দিচ্ছি।")
+                    if st.form_submit_button("নতুন নমুনা থেকে শিখুন",disabled=sample is None):
+                        if not allow:
+                            st.error("আগে সম্মতি দিন।")
+                        else:
+                            owner_voice.learn(cfg,sample.getvalue(),learn_pin)
+                            st.success("কণ্ঠের প্রোফাইল আপডেট হয়েছে।")
+                with st.form("remove_speaker",clear_on_submit=True):
+                    st.caption("প্রোফাইল সরালে স্থায়ীভাবে শেখানো সব রিপোর্টের বাক্যও মুছে যাবে।")
+                    pin = st.text_input("সুরক্ষা সরানোর PIN",type="password",max_chars=12)
+                    if st.form_submit_button("প্রোফাইল মুছে সুরক্ষা বন্ধ করুন"):
+                        owner_voice.confirm(cfg,pin,remove=True)
+                        st.session_state.pop("report_shortcuts",None)
+                        st.rerun()
+                return
+            weights()
+            st.write("শান্ত জায়গায় আলাদা দুটি বাক্য বলুন। প্রতিটি ১০–৩০ সেকেন্ড।")
+            st.caption("১ · আজকের কাজের পরিকল্পনা বাংলায় বলুন।")
+            first = record_voice("owner_first")
+            st.caption("২ · আপনার পরের ভিডিওর বিষয় ও গল্প বলুন।")
+            second = record_voice("owner_second")
+            with st.form("owner_setup", clear_on_submit=True):
+                pin = st.text_input("মালিকের PIN · ৬–১২ অঙ্ক",type="password",max_chars=12)
+                again = st.text_input("PIN আবার লিখুন",type="password",max_chars=12)
+                strict = st.checkbox("মিল পেলেও প্রতিবার PIN চাই", value=True)
+                st.caption("প্রতিবার PIN বন্ধ করলে মিল পাওয়া কণ্ঠে পাঁচটি এলোমেলো অঙ্ক পড়ে যাচাই করা যাবে।")
+                consent = st.checkbox("এটি আমার কণ্ঠ। এই কম্পিউটারে কণ্ঠের বৈশিষ্ট্য সংরক্ষণে সম্মতি দিচ্ছি।")
+                if st.form_submit_button("কণ্ঠ সুরক্ষা চালু করুন",type="primary"):
+                    if not consent or not first or not second or pin != again:
+                        st.error("দুটি রেকর্ডিং, সম্মতি ও একই PIN প্রয়োজন।")
+                        return
+                    port = int(os.getenv("API_PORT","8008"))
+                    info = requests.get(f"http://127.0.0.1:{port}/voice/health",timeout=3,allow_redirects=False)
+                    if info.status_code != 200 or info.json().get("smart_voice") != 1:
+                        st.error("আগে Restart.command দিয়ে নতুন Voice API চালু করুন।")
+                        return
+                    with st.spinner("কণ্ঠের মিল যাচাই হচ্ছে…"):
+                        owner_voice.enroll(cfg,[first.getvalue(),second.getvalue()],pin,strict)
+                    for key in ("owner_first_version","owner_second_version"):
+                        st.session_state[key]=st.session_state.get(key,0)+1
+                    st.rerun()
+        except (owner_voice.OwnerRequired,ValueError,RuntimeError) as exc:
+            st.error(str(exc))
+        except requests.RequestException:
+            st.error("Voice API পাওয়া যায়নি। Restart.command দিয়ে অ্যাপ চালু করুন।")
+        except (sqlite3.Error,OSError):
+            st.error("স্থানীয় কণ্ঠ প্রোফাইল পড়া বা সেভ করা যায়নি।")
+
+
+def render_personal(cfg):
+    from modules.assistant_state import AssistantState
+    from modules.local_voice import guest_answer, transcribe
+    with st.expander("অফলাইন বাংলা · অতিথির প্রশ্ন"):
+        st.caption("শুধু সময়, তারিখ ও সাহায্য। অডিও অ্যাপের কম্পিউটারে প্রক্রিয়া হয়। হোস্টিং ব্যবহার করলে সার্ভারে সংযোগ লাগবে।")
+        audio = st.audio_input("বলুন ‘এখন সময় কত’ বা ‘আজ কত তারিখ’",key="guest_question")
+        if st.button("অতিথির প্রশ্ন শুনুন",disabled=audio is None):
+            try:
+                with st.spinner("বাংলা শুনছি…"):
+                    text = transcribe(audio.getvalue())
+                st.text(text)
+                st.info(guest_answer(text))
+            except (RuntimeError,ValueError) as exc:
+                st.error(str(exc))
+    with st.expander("ব্যক্তিগত শব্দভান্ডার"):
+        state = AssistantState(cfg.db_path)
+        st.caption("প্রতি লাইনে একটি নাম বা আঞ্চলিক শব্দ লিখুন। সেভ করা শব্দ AI-এর অনলাইন নির্দেশনায় যাবে। গোপন তথ্য দেবেন না।")
+        with st.form("personal_words"):
+            text = st.text_area("শব্দ = অর্থ",value="\n".join(f"{k} = {v}" for k,v in state.vocabulary().items()),
+                                placeholder="আমাগো দোকান = মিজান ফটো স্টুডিও",max_chars=6600)
+            if st.form_submit_button("শব্দগুলো সেভ করুন"):
+                try:
+                    state.save_words(text)
+                    st.success("শব্দভান্ডার আপডেট হয়েছে।")
+                except ValueError as exc:
+                    st.error(str(exc))

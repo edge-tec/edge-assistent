@@ -100,7 +100,9 @@ class Audit(unittest.TestCase):
             for path, data in [("/publish/tiktok", {"video_path":"x","caption":"test"}),
                                ("/publish/instagram", {"video_path":"x","caption":"test"}),
                                ("/whatsapp/send", {"to_phone":"123","text":"test"})]:
-                self.assertEqual(self.client.post(path,json=data).json().get("status"), "dry_run", path)
+                self.assertEqual(self.client.post(path,json=data).status_code,403)
+                with patch("modules.owner_voice.require_action"):
+                    self.assertEqual(self.client.post(path,json=data).json().get("status"), "dry_run", path)
             post.assert_not_called()
 
     def test_failed_render_is_not_published(self):
@@ -117,7 +119,9 @@ class Audit(unittest.TestCase):
         client = self.client
         memory = client.post("/voice/memory", json={"fact_key":"studio","fact_value":"test"}).json()["fact"]
         self.assertEqual(client.get("/voice/memory").json()["facts"][0]["id"], memory["id"])
-        client.delete(f"/voice/memory/{memory['id']}")
+        self.assertEqual(client.delete(f"/voice/memory/{memory['id']}").status_code,403)
+        with patch("modules.owner_voice.require_action"):
+            client.delete(f"/voice/memory/{memory['id']}")
         self.assertFalse(client.get("/voice/memory").json()["facts"])
         reminder = client.post("/voice/reminders", json={"title":"test"}).json()["reminder"]
         self.assertEqual(client.get("/voice/reminders").json()["pending_count"], 1)

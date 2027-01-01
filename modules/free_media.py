@@ -146,7 +146,7 @@ class FreeMediaClient:
                     "gsrnamespace": 6,
                     "gsrlimit": 8,
                     "prop": "imageinfo",
-                    "iiprop": "url|size|mime",
+                    "iiprop": "url|size|mime|extmetadata",
                     "iiurlwidth": 1920,
                     "format": "json",
                 },
@@ -186,6 +186,7 @@ class FreeMediaClient:
                     "id": uid,
                     "query": query,
                     "page": info.get("descriptionurl", ""),
+                    "license": ((info.get("extmetadata") or {}).get("LicenseShortName") or {}).get("value",""),
                 }
             except (OSError, requests.RequestException) as exc:
                 logger.warning("Wikimedia Commons download failed (%s)", type(exc).__name__)

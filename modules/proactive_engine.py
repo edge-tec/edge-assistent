@@ -119,7 +119,9 @@ class ProactiveEngine:
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT * FROM proactive_alerts WHERE acknowledged = 0 ORDER BY id DESC LIMIT ?",
+                    """SELECT * FROM proactive_alerts WHERE acknowledged = 0
+                       ORDER BY (alert_type='booking_overlap') DESC, CASE severity WHEN 'high' THEN 0 WHEN 'warning' THEN 1 ELSE 2 END,
+                       id DESC LIMIT ?""",
                     (max(1, min(100, int(limit))),),
                 ).fetchall()
             return [dict(r) for r in rows]
@@ -134,26 +136,35 @@ class ProactiveEngine:
         created: list[dict[str, Any]] = []
 
         # 1) Overdue or upcoming reminders (within next 30 minutes)
-        rem_store = ReminderStore(self.db_path)
-        for rem in rem_store.list_reminders(status="pending", limit=50):
-            due_str = str(rem.get("due_at") or "").strip()
-            if not due_str:
-                continue
-            try:
-                due_dt = datetime.strptime(due_str[:16], "%Y-%m-%d %H:%M")
-            except ValueError:
-                continue
-            if due_dt <= current + timedelta(minutes=30):
-                is_overdue = due_dt < current
-                alert = self.create_alert(
-                    alert_key=f"rem:{rem['id']}:{due_str[:16]}",
-                    alert_type="reminder",
-                    severity="high" if is_overdue else "warning",
-                    title="⏰ বকেয়া রিমাইন্ডার" if is_overdue else "⏰ আসন্ন রিমাইন্ডার",
-                    message=f"{rem['title']} (সময়: {due_str})",
-                )
-                if alert:
-                    created.append(alert)
+        ReminderStore(self.db_path)
+        clock=current.strftime("%Y-%m-%d %H:%M")
+        horizon=(current+timedelta(minutes=30)).strftime("%Y-%m-%d %H:%M")
+        with self.connect() as db:
+            # Upgrade existing cards in place, without another outbound notification.
+            db.execute("""UPDATE proactive_alerts SET severity='high',title='⏰ রিমাইন্ডারের সময় হয়েছে'
+                WHERE acknowledged=0 AND alert_type='reminder' AND title!='⏰ রিমাইন্ডারের সময় হয়েছে'
+                AND alert_key IN (SELECT 'rem:'||id||':'||due_at FROM assistant_reminders
+                    WHERE status='pending' AND due_at<=?)""",(clock,))
+            # Preserve existing outbound eligibility. Additional backlog cards stay local.
+            reminders=db.execute("""WITH original_batch AS (
+                SELECT id FROM assistant_reminders WHERE status='pending' ORDER BY due_at,id LIMIT 50
+            ) SELECT r.*, r.id IN (SELECT id FROM original_batch) AS can_notify
+                FROM assistant_reminders r
+                WHERE status='pending' AND due_at<>'' AND due_at<=?
+                AND NOT EXISTS (SELECT 1 FROM proactive_alerts a
+                    WHERE a.alert_key='rem:'||r.id||':'||r.due_at)
+                ORDER BY priority='high', due_at ASC, id ASC""",(horizon,)).fetchall()
+        for rem in reminders:
+            due=rem["due_at"]
+            is_due=due<=clock
+            alert=self.create_alert(
+                alert_key=f"rem:{rem['id']}:{due}",alert_type="reminder",
+                severity="high" if is_due or rem["priority"]=="high" else "warning",
+                title="⏰ রিমাইন্ডারের সময় হয়েছে" if is_due else "⏰ আসন্ন রিমাইন্ডার",
+                message=f"{rem['title']} (সময়: {due})",
+                notify_telegram=bool(rem["can_notify"]))
+            if alert:
+                created.append(alert)
 
         # 2) Upcoming client shoots/bookings within next 24 hours
         auto = ExecutiveAutomationEngine(self.settings)
@@ -162,6 +173,22 @@ class ProactiveEngine:
                 AND event_datetime BETWEEN ? AND ? ORDER BY event_datetime""",
                 ((current-timedelta(hours=1)).strftime("%Y-%m-%d %H:%M"),
                  (current+timedelta(hours=24)).strftime("%Y-%m-%d %H:%M"))).fetchall()
+        slots={}
+        for row in upcoming:
+            if row["event_datetime"]>=clock:
+                slots.setdefault(row["event_datetime"],[]).append(row["id"])
+        conflicts={f"overlap:{slot}:"+",".join(map(str,sorted(ids))):(slot,len(ids))
+                   for slot,ids in slots.items() if len(ids)>1}
+        with self.connect() as db:
+            for card in db.execute("SELECT alert_key FROM proactive_alerts WHERE alert_type='booking_overlap' AND acknowledged=0").fetchall():
+                if card[0] not in conflicts:
+                    db.execute("UPDATE proactive_alerts SET acknowledged=1 WHERE alert_key=?",(card[0],))
+        for key,(slot,count) in conflicts.items():
+            alert=self.create_alert(key,"booking_overlap","একই সময়ে একাধিক বুকিং",
+                f"{slot} সময়ে {count}টি বুকিং নিশ্চিত করা আছে। সময়সূচি মিলিয়ে নিন।",
+                severity="high",notify_telegram=False)
+            if alert:
+                created.append(alert)
         for row in upcoming:
             bk = dict(row)
             ev_str = str(bk.get("event_datetime") or "").strip()
@@ -182,6 +209,17 @@ class ProactiveEngine:
                 )
                 if alert:
                     created.append(alert)
+
+        with self.connect() as db:
+            db.execute("""UPDATE proactive_alerts SET acknowledged=1
+                WHERE acknowledged=0 AND alert_type='reminder' AND NOT EXISTS
+                (SELECT 1 FROM assistant_reminders WHERE status='pending'
+                AND alert_key='rem:'||assistant_reminders.id||':'||due_at)""")
+            db.execute("""UPDATE proactive_alerts SET acknowledged=1
+                WHERE acknowledged=0 AND alert_type='booking' AND NOT EXISTS
+                (SELECT 1 FROM client_bookings WHERE status='confirmed' AND event_datetime>=?
+                AND alert_key='booking:'||client_bookings.id||':'||substr(event_datetime,1,10))""",
+                ((current-timedelta(hours=1)).strftime("%Y-%m-%d %H:%M"),))
 
         # 3) Background worker failed/review job watchdog
         ops = Ops(self.settings)
@@ -223,8 +261,10 @@ class ProactiveEngine:
             if alert:
                 created.append(alert)
 
+        with self.connect() as db:
+            active=db.execute("SELECT count(*) FROM proactive_alerts WHERE acknowledged=0").fetchone()[0]
         return {
             "checked_at": current.isoformat(timespec="seconds"),
             "new_alerts": len(created),
-            "active_alerts": len(self.list_alerts(include_acknowledged=False)),
+            "active_alerts": active,
         }

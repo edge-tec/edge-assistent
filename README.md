@@ -148,3 +148,46 @@ Once verified in `DRY_RUN=true`, set `DRY_RUN=false` in `.env` and restart the s
 ```bash
 sudo systemctl restart growth-api.service growth-dashboard.service growth-worker.service
 ```
+
+### Owner voice and private briefings
+
+Open the voice dashboard and expand **কণ্ঠ সুরক্ষা**. Enroll two separate recordings with your PIN. A matching voice is a similarity check and can be mistaken for a similar voice or a recording. Leave the default per-turn PIN mode on if needed. The alternative mode asks for five spoken digits with a matching voice or one PIN approval. Typed chat uses dashboard authentication.
+
+Use the current PIN to switch modes without enrolling again. After teaching a new sample, the restore option discards all learned adjustments and returns to the original enrollment. It preserves the PIN and current mode. Both operations invalidate pending spoken challenges.
+
+For **অফলাইন ব্যক্তিগত রিপোর্ট**, supply a matching recording and PIN for each request. Speak a short request such as **আজকের হিসাব ও বুকিং বলো** or select a report explicitly. Selected reports skip transcription and still verify the speaker. These read-only reports use the app host's local date, database and models. They do not invoke remote chat, TTS or publishing. A hosted installation receives the recording on its server. Use HTTPS. Guest questions remain limited to time, date and help.
+
+#### Personal report shortcuts
+
+In **কণ্ঠ সুরক্ষা → নিজের বাক্যে রিপোর্ট খুলুন**, select a report, record a distinct 2–5 second phrase and enter the owner PIN. Leave the checkbox clear to keep the phrase in this session, or check it to store acoustic features in the local owner profile. Each storage option supports one phrase per report. Training a replacement overwrites the previous phrase for that report in the selected store. No recording is written to the profile.
+
+Under **অফলাইন ব্যক্তিগত রিপোর্ট**, choose **স্থায়ী বাক্য** or **এই সেশনের বাক্য**, repeat the phrase and enter the PIN. Delete a saved phrase with **নির্বাচিত স্থায়ী বাক্য মুছুন** and the owner PIN. Removing the owner profile deletes its saved phrases. The speaker file is separate from the worker's daily SQLite backup.
+
+This compares sound patterns for fixed read-only reports, skips transcription and rejects ambiguous matches. It cannot interpret arbitrary wording, negation or intent. Use the explicit report selector for certainty. The shortcut never approves actions or substitutes for owner verification.
+
+On macOS, the local Whisper process stays warm for 90 seconds after a transcription and is stopped after an inference timeout. Linux keeps the single-request model lock. Spoken verification digits use the normal transcription path.
+
+
+#### Personal memory and Bengali follow-ups
+
+Try **মনে রাখো, আমার চ্যানেলের নাম EchoVerse**. Check the approval card and approve it within five minutes. With an enrolled profile, saving a fact also requires the owner PIN. Ask **আমার চ্যানেলের নাম কী?** in a new session. The memory panel lets you update a fact by saving its key again or delete it with the owner PIN. Personal and business facts cannot overwrite each other using the same key. Choose a distinct key if they conflict.
+
+Saved facts may be included in online AI prompts. Keep secrets out of memory. Conversation history is a separate opt-in setting. Clearing history leaves approved facts and voice shortcuts intact. Earlier backups can still contain deleted information.
+
+The local text assistant recognizes short Bengali follow-ups such as **আজকের হিসাব বলো**, **আর বুকিং?**, **আবার বলো**. Repeating a report queries current data. The assistant asks for clarification when a repeat request does not identify a supported read-only question. Live audio conversations use the configured voice provider.
+
+#### Context, priorities and playback
+
+The assistant supports short text follow-ups in the current conversation. Try **গতকালের বুকিং দেখাও**, **আর আজকেরটা?**, **আগামীকালেরটা?** or ask **কালকের বুকিং** and then clarify **আগামীকালের**. Dates use the app host clock. **আজ আর গতকালের হিসাব তুলনা করো** compares recorded income minus expense only when both days have entries. **এখন কী করব?** checks due reminders, the next two scheduled items today and a high-priority alert. The private offline report panel also offers this last option with speaker and PIN verification.
+
+The worker promotes due reminder cards without sending a second message. It checks all pending reminders through the next 30 minutes, retaining the original 50-item eligibility window for Telegram. Additional cards appear locally. Confirmed bookings starting at the same minute in the coming 24 hours trigger a local scheduling warning. This does not check duration or reschedule bookings. Opening a warning does not mark a task done.
+
+The voice widget checks up to three due reminders per foreground poll. Each reminder has a short database reservation while speech is generated, preventing simultaneous tabs from receiving the same spoken alert. If a conversation starts during the check, the reminder appears as text. Local multi-sentence replies can synthesize two chunks concurrently. The player decodes the next chunk ahead of playback and discards queued audio on interruption.
+
+### Phase 3 API controls
+
+Open **Integration Health → Quota, Retry & Errors** to save optional Gemini request limits. Each limit starts at zero (disabled). The API, dashboard and workers must share the same SQLite database. With either limit enabled, each admitted attempt counts once across models, including retries, fallbacks, embeddings, live probes and Live session creation. Windows roll over the preceding 60 seconds and 24 hours. Audio frames within an open session do not consume additional local slots. Disabling both pauses accounting. Previously counted attempts still expire normally.
+
+These controls measure application requests, independent of provider billing, token quotas and traffic from other apps. A local limit pauses queued script and video work without spending a failure attempt. Publishing interruptions still require review. The model list shows eligibility, and a live diagnostic can consume quota. A 429 starts a persisted cooldown using the provider's retry delay when available. Structured generation can switch models for throttling, temporary failures and unavailable models. Fix access errors in the credential settings.
+
+The optional voice fallback requires VOICE_FALLBACK_URL and VOICE_FALLBACK_MODEL. It can forward the current text, or audio when VOICE_FALLBACK_STT is set, to that endpoint. Leave these unset to keep the alternate provider off. Use HTTPS outside loopback.

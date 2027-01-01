@@ -64,6 +64,12 @@ def monitor(ops):
         b.metric("Priced calls · estimated USD",f'{sum(r["estimated_usd"] or 0 for r in usage):.6f}' if unpriced < sum(r["calls"] for r in usage) else "—")
         c.metric("Unpriced calls",unpriced)
         st.dataframe(usage,hide_index=True,width="stretch")
+        reasons = ops.outcomes(days)
+        if reasons:
+            st.caption("ব্যর্থ ও বাতিল অনুরোধ। legacy_unknown মানে পুরোনো রেকর্ডে কারণ সংরক্ষিত নেই।")
+            for row in reasons:
+                row["last_seen"] = datetime.fromtimestamp(row["last_seen"]).isoformat(timespec="seconds")
+            st.dataframe(reasons,hide_index=True,width="stretch")
     else:
         st.caption("No Gemini calls recorded in this period.")
 
@@ -118,5 +124,9 @@ def render_operations(settings):
         st.markdown("#### Database backups")
         st.caption("Daily SQLite snapshot · newest seven retained · includes app data, jobs and usage. Admin credentials are separate.")
         st.code(str(ops.folder),language=None)
+        from modules.snapshots import verified
         for path in ops.snapshots():
+            if not verified(path):
+                st.error(f"{path.name} · Verification failed. Do not restore.")
+                continue
             st.text(f"{path.name} · {path.stat().st_size/1024:.0f} KB")

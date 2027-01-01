@@ -20,7 +20,7 @@ class AIImageGenerator:
 
     FALLBACK_MODELS: tuple[str, ...] = (
         "gemini-nano-banana-2.1",
-        "gemini-3.1-flash-lite-image",
+        "gemini-3.1-flash-image",
     )
 
     def __init__(self, api_key: str, model: str = "gemini-nano-banana-2.1") -> None:
@@ -62,7 +62,10 @@ class AIImageGenerator:
             try:
                 img_bytes = self._call_with_timeout(model_name, prompt, timeout_sec=35.0)
                 if img_bytes:
-                    dest_png.write_bytes(img_bytes)
+                    import io
+                    from PIL import Image
+                    with Image.open(io.BytesIO(img_bytes)) as picture:
+                        picture.convert("RGB").save(dest_png,"PNG")
                     logger.info("Generated AI scene image (%s) -> %s", model_name, dest_png.name)
                     return dest_png
             except Exception as exc:

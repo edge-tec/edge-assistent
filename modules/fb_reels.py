@@ -56,7 +56,7 @@ class FacebookReelsManager:
         if not self.settings.gemini_api_key:
             raise ValueError("GEMINI_API_KEY সেট করা নেই। আগে ⚙️ Settings & Keys ট্যাবে সেভ করো।")
 
-        brain = GeminiBrain(self.settings.gemini_api_key, self.settings.gemini_model)
+        brain = GeminiBrain(self.settings.gemini_api_key, self.settings.gemini_model, db_path=self.settings.db_path)
         script = ScriptGenerator(self.settings, self.db, brain).generate(
             topic=f"{topic.strip()} (Facebook Reels 9:16 viral scroll-stopper)",
             video_format="short",

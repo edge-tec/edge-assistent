@@ -46,6 +46,14 @@ class AssistantTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.state.save_style("other","সংক্ষিপ্ত")
 
+    def test_vocabulary_and_explicit_memory(self):
+        self.state.save_words("আমাগো দোকান = আলোর স্টুডিও")
+        self.assertIn("আলোর স্টুডিও",self.agent.system_prompt())
+        item = self.agent.tools.remember_fact("business","shop","studio")
+        self.assertFalse(self.agent.tools.memory.list_facts())
+        self.state.decide(item["id"],True,self.cfg)
+        self.assertEqual(self.agent.tools.memory.list_facts()[0]["fact_value"],"studio")
+
     def test_local_daily_multi_request(self):
         from modules.daily_assistant import match_request
         self.assertFalse(match_request("হিসাব ও পোস্ট করে দাও"))
@@ -100,7 +108,9 @@ class AssistantTests(unittest.TestCase):
             self.state.save_turn("other",str(n),revision)
         restored = AssistantState(self.cfg.db_path)
         self.assertIn("বৃষ্টি",[r["assistant"] for r in restored.recall("ঢাকা",[])])
-        self.client.post("/voice/context",json={"clear":True,"remember":True})
+        self.assertEqual(self.client.post("/voice/context",json={"clear":True,"remember":True}).status_code,403)
+        with patch("modules.owner_voice.require_action"):
+            self.client.post("/voice/context",json={"clear":True,"remember":True})
         self.state.save_turn("stale","deleted",revision)
         self.assertEqual(restored.recall("",[]),[])
 
@@ -325,7 +335,9 @@ assert meta["label"] == "Test" and meta["code_verifier"]
         rag_ctx = self.agent.tools.knowledge.render_relevant_context("Gold Wedding Package")
         self.assertIn("35000", rag_ctx)
 
-        self.client.delete(f"/knowledge/{doc_id}")
+        self.assertEqual(self.client.delete(f"/knowledge/{doc_id}").status_code,403)
+        with patch("modules.owner_voice.require_action"):
+            self.client.delete(f"/knowledge/{doc_id}")
         self.assertEqual(self.client.get("/knowledge").json()["documents"], [])
 
         # Proactive engine: overdue reminder + daily briefing + deduplication + ack
@@ -368,3 +380,193 @@ assert meta["label"] == "Test" and meta["code_verifier"]
         # Invalid/expired CSRF state must fail cleanly with 400
         cb_resp = self.client.get("/auth/youtube/callback?state=invalid&code=abc")
         self.assertEqual(cb_resp.status_code, 400)
+
+    def test_approved_personal_dialogue(self):
+        from modules.memory_store import AssistantMemoryStore
+        from api.voice_api import _SESSION_HISTORY
+        self.state.configure(True)
+        def say(text):
+            r=self.client.post("/voice/chat_stream",json=dict(text=text,speak=False,session_id="memory-check"))
+            event=json.loads(r.text.splitlines()[-1])
+            self.assertEqual(event["provider"],"local")
+            return event["full_reply"]
+        self.assertIn("অনুমোদন",say("মনে রাখো, আমার চ্যানেলের নাম EchoVerse।"))
+        self.assertNotIn("EchoVerse",str(_SESSION_HISTORY["memory-check"]))
+        self.assertEqual(self.state.recall("",[]),[])
+        self.assertNotIn("EchoVerse",say("আমার চ্যানেলের নাম কী?"))
+        item=self.state.pending()[0]
+        self.state.decide(item["id"],True,self.cfg)
+        fresh=AssistantMemoryStore(self.cfg.db_path)
+        self.assertEqual(fresh.get_personal("চ্যানেলের নাম"),"EchoVerse")
+        self.assertIn("EchoVerse",say("আমার ইউটিউব চ্যানেলের নাম মনে আছে?"))
+        self.assertIn("EchoVerse",say("আবার বলো"))
+        self.assertNotIn("EchoVerse",str(_SESSION_HISTORY["memory-check"]))
+        fresh.delete_fact(fresh.list_facts()[0]["id"])
+        self.assertNotIn("EchoVerse",say("আমার চ্যানেলের নাম কী?"))
+        self.assertIn("অনুমোদন",say("আমার নাম মিজান, মনে রাখো"))
+        self.state.decide(self.state.pending()[0]["id"],False,self.cfg)
+        self.assertNotIn("মিজান",say("আমার নাম কী?"))
+
+    def test_natural_followup_is_read_only(self):
+        from modules.bangla_dialogue import report_sections
+        history=[{"user":"আজকের হিসাব বলো","assistant":"আয়"}]
+        self.assertEqual(report_sections("আর বুকিং?",history),("bookings",))
+        self.assertFalse(report_sections("আর বুকিং বাতিল করো",history))
+        self.assertFalse(report_sections("আবার বলো",[{"user":"ইমেইল পাঠাও"}]))
+        self.assertIn("ওয়ালাইকুম",self.agent.respond_to_text("আসসালামু আলাইকুম",generate_audio=False).reply_text)
+
+    def test_personal_data_stays_out_of_documents(self):
+        memory=self.agent.tools.memory
+        memory.remember("business","business_name","Studio")
+        memory.remember("personal","name","Private")
+        memory.remember("personal","address","Private address")
+        profile=self.agent.tools.automation._studio_profile()
+        self.assertEqual(profile["name"],"Studio")
+        self.assertNotIn("Private",str(profile))
+        with self.assertRaises(ValueError):
+            memory.remember("personal","business_name","Replacement")
+        self.assertEqual(self.agent.tools.automation._studio_profile()["name"],"Studio")
+
+    def test_chained_followups(self):
+        from modules.bangla_dialogue import report_sections
+        history=[{"user":"আজকের হিসাব বলো"},{"user":"আর বুকিং?"},{"user":"আবার বলো"}]
+        self.assertEqual(report_sections("আরেকবার বলো",history),("bookings",))
+        history.append({"user":"ভিডিও প্রকাশ করো"})
+        self.assertEqual(self.agent._local_answers("আবার বলো",history),["কোন তথ্যটা আবার বলব?"])
+        self.assertFalse(self.state.pending())
+
+    def test_relative_days_and_context_reset(self):
+        from datetime import datetime
+        from modules.daily_assistant import daily_summary
+        from modules.bangla_dialogue import report_request
+        now=datetime(2027,1,1,8,0)
+        with self.state.connect() as db:
+            db.executemany("INSERT INTO client_bookings(client_name,service_type,event_datetime,due_amount) VALUES('Demo','Photo',?,?)",
+                [("2026-12-31 23:59",900),("2027-01-01 00:00",300),("2027-01-02 00:00",600)])
+        history=[]
+        for text,expected,amount in [("গতকালের বুকিং দেখাও",-1,900),("আর আজকেরটা?",0,300),
+                                     ("আগামীকালেরটা?",1,600),("আবার বলো",1,600)]:
+            offset,sections=report_request(text,history)
+            self.assertEqual((offset,sections),(expected,("bookings",)))
+            with self.state.connect() as db:
+                reply=" ".join(daily_summary(db,sections,now,offset=offset))
+            self.assertIn(f"{amount} টাকা",reply)
+            history.append(dict(user=text,assistant=reply))
+        self.assertEqual(report_request("আর হিসাব?",history),(1,("finance",)))
+        self.assertIn("নাকি",self.agent._local_answers("কালকের বুকিং?",history)[0])
+        history.append({"user":"কালকের বুকিং?"})
+        self.assertEqual(report_request("গতকালের",history),(-1,("bookings",)))
+        history.append({"user":"ফেসবুকে পোস্ট করো"})
+        self.assertFalse(report_request("আর আজকেরটা?",history)[1])
+        self.assertFalse(report_request("আজকের হিসাব বলো এবং মেসেজ পাঠাও",history)[1])
+
+    def test_priority_and_alert_lifecycle(self):
+        from datetime import datetime,timedelta
+        from modules.daily_assistant import daily_summary
+        now=datetime(2027,1,1,8,0)
+        store=self.agent.tools.reminders
+        engine=self.agent.tools.proactive
+        with self.state.connect() as db:
+            db.executemany("INSERT INTO assistant_reminders(title,due_at) VALUES(?,?)",
+                           [(str(i),"2026-12-31 16:00") for i in range(55)])
+            db.executemany("INSERT INTO client_bookings(client_name,service_type,event_datetime) VALUES(?,'Photo','2027-01-01 08:30')",[("Alice",),("Bob",)])
+        soon=store.add_reminder("Next","2027-01-01 08:15")
+        store.add_reminder("Urgent","2027-01-01 07:45",priority="high")
+        with patch.object(engine,"_send_telegram_note",return_value=False) as send:
+            first=engine.run_cycle(now)
+            self.assertGreater(first["active_alerts"],55)
+            self.assertEqual(engine.list_alerts()[0]["alert_type"],"booking_overlap")
+            card=next(a for a in engine.list_alerts(limit=100) if a["message"].startswith("Next"))
+            self.assertEqual(card["severity"],"warning")
+            send.reset_mock()
+            self.assertEqual(engine.run_cycle(now+timedelta(minutes=16))["new_alerts"],0)
+            send.assert_not_called()
+        with self.state.connect() as db:
+            report=daily_summary(db,("priorities",),now)
+        self.assertIn("Urgent",report[0])
+        self.assertIn("08:15",report[1])
+        self.assertIn("08:30",report[2])
+        self.assertIn("একাধিক",report[-1])
+        self.assertEqual(next(a for a in engine.list_alerts(limit=100) if a["id"]==card["id"])["severity"],"high")
+        store.mark_done(soon["id"])
+        self.assertFalse(any(a["id"]==card["id"] for a in engine.list_alerts(limit=100)))
+        with self.state.connect() as db:
+            db.execute("UPDATE client_bookings SET status='cancelled' WHERE client_name='Bob'")
+        engine.run_cycle(now+timedelta(minutes=17))
+        self.assertFalse(any(a["alert_type"]=="booking_overlap" for a in engine.list_alerts()))
+
+    def test_single_spoken_reminder_claim(self):
+        from modules.reminders_store import ReminderStore
+        store=self.agent.tools.reminders
+        peer=ReminderStore(self.cfg.db_path)
+        item=store.add_reminder("demo","2020-01-01 07:00")
+        key=item["id"]
+        with store.spoken_alert(key) as token:
+            self.assertTrue(token)
+            with peer.spoken_alert(key) as other:
+                self.assertIsNone(other)
+        with peer.spoken_alert(key) as retry:
+            self.assertFalse(store.mark_notified(key,token))
+            self.assertTrue(peer.mark_notified(key,retry))
+        self.assertFalse(store.get_due_unnotified())
+        item=store.add_reminder("cancelled","2020-01-01 07:00")
+        with store.spoken_alert(item["id"]) as token:
+            peer.mark_done(item["id"])
+            self.assertFalse(store.mark_notified(item["id"],token))
+
+    def test_local_voice_prepares_two_chunks_in_order(self):
+        import threading
+        second=threading.Event()
+        def chunk(sentence,voice,rate,start,index,engine):
+            if index==0:
+                self.assertTrue(second.wait(timeout=2))
+            else:
+                second.set()
+            return {"type":"chunk","index":index,"audio_base64":"ok"}
+        with patch.object(self.agent,"_make_audio_chunk_event",side_effect=chunk):
+            result=list(self.agent.stream_turn(transcript="আজকের হিসাব ও বুকিং"))
+        chunks=[e for e in result if e["type"]=="chunk"]
+        self.assertEqual([c["index"] for c in chunks],[0,1])
+        self.assertTrue(all(c["audio_base64"] for c in chunks))
+
+    def test_comparison_requires_both_days(self):
+        from datetime import datetime
+        from modules.daily_assistant import daily_summary
+        from modules.bangla_dialogue import report_request
+        now=datetime(2027,1,1,8)
+        _,sections=report_request("গতকালের সাথে তুলনা করো",[{"user":"আজকের হিসাব বলো"}])
+        self.assertEqual(sections,("comparison",))
+        ledger=self.agent.tools.weekly_report
+        ledger.add_entry("income","studio",500,entry_date="2027-01-01")
+        with self.state.connect() as db:
+            self.assertIn("পেলে",daily_summary(db,sections,now)[0])
+        ledger.add_entry("expense","studio",100,entry_date="2027-01-01")
+        ledger.add_entry("income","studio",700,entry_date="2026-12-31")
+        with self.state.connect() as db:
+            self.assertIn("300 টাকা কম",daily_summary(db,sections,now)[1])
+        self.assertFalse(report_request("গতকালের সাথে তুলনা করো",[{"user":"বুকিং দেখাও"}])[1])
+
+    def test_due_voice_retries_and_respects_style(self):
+        store=self.agent.tools.reminders
+        store.add_reminder("Test due","2020-01-01 07:00")
+        self.state.save_style("সম্বোধন ছাড়া","স্বাভাবিক")
+        def poll():
+            return self.client.post("/voice/reminders/check_due",json={}).json()["alerts"]
+        with patch("modules.voice_agent.BanglaVoiceAgent.synthesize_reminder_alert",side_effect=TimeoutError):
+            self.assertFalse(poll())
+        with patch("modules.voice_agent.EdgeBanglaTTS.synthesize",side_effect=OSError):
+            reply=poll()
+            self.assertEqual(len(reply),1)
+            self.assertNotIn("বস",reply[0]["alert_text"])
+            self.assertFalse(poll())
+
+    def test_stream_local_budget_message(self):
+        from unittest.mock import Mock
+        from modules import api_quota
+        api_quota.configure(self.cfg.db_path,1,0)
+        api_quota.status(self.cfg.db_path,reserve=True)
+        send=Mock()
+        self.agent._client=SimpleNamespace(models=SimpleNamespace(generate_content_stream=send))
+        events=list(self.agent.stream_turn(transcript="হ্যালো",speak=False))
+        self.assertIn("অনুরোধসীমা",events[-1]["full_reply"])
+        send.assert_not_called()

@@ -96,7 +96,7 @@ def run_daily_pipeline(
     cfg = settings or Settings()
     setup_logging(cfg)
     db = VideoBrainDB(cfg.db_path)
-    brain = GeminiBrain(api_key=cfg.gemini_api_key, model=cfg.gemini_model)
+    brain = GeminiBrain(api_key=cfg.gemini_api_key, model=cfg.gemini_model, db_path=cfg.db_path)
 
     analytics = AnalyticsFetcher(cfg, db)
     snapshots_added = analytics.fetch_due_snapshots()
@@ -153,14 +153,14 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.mode == "analytics":
             db = VideoBrainDB(cfg.db_path)
-            brain = GeminiBrain(api_key=cfg.gemini_api_key, model=cfg.gemini_model)
+            brain = GeminiBrain(api_key=cfg.gemini_api_key, model=cfg.gemini_model, db_path=cfg.db_path)
             AnalyticsFetcher(cfg, db).fetch_due_snapshots()
             FeedbackLoop(cfg, db, brain).run()
             return 0
 
         if args.mode == "community":
             db = VideoBrainDB(cfg.db_path)
-            brain = GeminiBrain(api_key=cfg.gemini_api_key, model=cfg.gemini_model)
+            brain = GeminiBrain(api_key=cfg.gemini_api_key, model=cfg.gemini_model, db_path=cfg.db_path)
             CommunityBot(cfg, db, brain).poll_youtube_comments()
             return 0
 

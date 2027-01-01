@@ -274,7 +274,7 @@ class TrendSpyEngine:
             "- bangla_hook (an irresistible 3-second opening Bangla hook sentence)"
         )
         try:
-            brain = GeminiBrain(api_key=self.settings.gemini_api_key, model=self.settings.gemini_model)
+            brain = GeminiBrain(api_key=self.settings.gemini_api_key, model=self.settings.gemini_model, db_path=self.settings.db_path)
             parsed = brain.generate_structured(
                 prompt=prompt,
                 schema=OutlierAnalysisResponse,
@@ -425,7 +425,7 @@ class TrendSpyEngine:
             '- "improved_super_title": an even stronger Bangladeshi Bangla title combining the best of A & B\n'
             '- "improved_thumbnail_text": 2-4 punchy Bangla words for the thumbnail overlay'
         )
-        brain = GeminiBrain(api_key=self.settings.gemini_api_key, model=self.settings.gemini_model)
+        brain = GeminiBrain(api_key=self.settings.gemini_api_key, model=self.settings.gemini_model, db_path=self.settings.db_path)
         res = brain.generate_structured(
             prompt=prompt,
             schema=ABTestResult,

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Edge Assistant Pro — 1-Command Hostvra Panel / Ubuntu VPS Installer
 set -euo pipefail
+umask 077
 
 APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$APP_DIR"
@@ -27,8 +28,10 @@ if [ ! -f .env ]; then
   echo "Created .env from .env.example"
 fi
 
+chmod 600 .env
+chmod 700 credentials database
 if ! grep -q "^APP_HOST=" .env; then
-  echo "APP_HOST=0.0.0.0" >> .env
+  echo "APP_HOST=127.0.0.1" >> .env
 fi
 
 echo "=== [4/5] Verifying Core Imports ==="
@@ -37,6 +40,6 @@ echo "=== [4/5] Verifying Core Imports ==="
 echo "=== [5/5] Ready to Launch on Hostvra! ==="
 echo "Start Command (Hostvra Python App Startup File): start_hostvra.py"
 echo "Manual Run:  $APP_DIR/.venv/bin/python $APP_DIR/start_hostvra.py"
-echo "Dashboard:   http://YOUR_SERVER_IP:8501"
-echo "Live Voice:  http://YOUR_SERVER_IP:8008/live"
+echo "Dashboard:   https://YOUR_DOMAIN/"
+echo "Live Voice:  https://YOUR_DOMAIN/live"
 echo "Nginx Proxy: Paste deploy/hostvra_nginx.conf into Hostvra Domain -> Nginx Custom Config"

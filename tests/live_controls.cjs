@@ -40,7 +40,12 @@ const run = vm.runInNewContext(js+'\n(async()=>{'+`
   await probe();
   await wakeBtn.onclick();
   assert.ok(wake);
-  const result = [{transcript:"Hey Edge"}];
+  assert.equal(wake.lang,"bn-BD");
+  const unrelated = [{transcript:"আকাশের দিকে তাকাও"}];
+  unrelated.isFinal = true;
+  wake.onresult({resultIndex:0,results:[unrelated]});
+  assert.ok(wake);
+  const result = [{transcript:"এই এজ"}];
   result.isFinal = true;
   wake.onresult({resultIndex:0,results:[result]});
   await settle();
@@ -62,10 +67,35 @@ const run = vm.runInNewContext(js+'\n(async()=>{'+`
   stopLiveMode();
   assert.equal(liveMode,false);
   assert.equal(micStream,null);
+  const decoded=[], started=[];
+  let release;
+  audioCtx.decodeAudioData=async bytes=>{
+    const id=new Uint8Array(bytes)[0];
+    decoded.push(id);
+    return id;
+  };
+  audioCtx.createBufferSource=()=>({
+    connect(){},stop(){},
+    start(){started.push(this.buffer);release=this.onended;}
+  });
+  enqueueAudioBase64("QQ==");
+  enqueueAudioBase64("Qg==");
+  enqueueAudioBase64("Qw==");
+  await settle();
+  assert.equal(decoded.join(","),"65,66");
+  assert.equal(started.join(","),"65");
+  release();
+  await settle();
+  assert.equal(decoded.join(","),"65,66,67");
+  assert.equal(started.join(","),"65,66");
+  stopPlayback();
+  release();
+  await settle();
+  assert.equal(started.join(","),"65,66");
 })()`,browser);
 run.then(()=>{
   assert.equal(sends,0);
   assert.equal(played,0);
   assert.equal(recordingCount,3);
-  console.log("Wake, disconnect, resume, interrupt, stop and no replay passed.");
+  console.log("Wake, disconnect, resume, interrupt, stop, ordered predecode and no replay passed.");
 }).catch(err=>{console.error(err);process.exitCode=1});

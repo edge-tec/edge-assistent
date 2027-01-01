@@ -24,6 +24,9 @@ def send_to_telegram(
     Send the rendered MP4 video and SEO caption to a Telegram chat or channel.
     Falls back to a text summary if the MP4 exceeds Telegram's 50MB Bot API limit.
     """
+    from config.settings import live_settings
+    if live_settings().dry_run:
+        return False, "Dry run: Telegram delivery skipped."
     token = bot_token.strip()
     cid = chat_id.strip()
     if not token or not cid:
@@ -86,6 +89,9 @@ def send_to_telegram(
 
 def notify_webhook(webhook_url: str, result: PipelineResult, timeout: int = 20) -> tuple[bool, str]:
     """POST completed video metadata & SEO pack to an automation webhook (Zapier/n8n/Make)."""
+    from config.settings import live_settings
+    if live_settings().dry_run:
+        return False, "Dry run: webhook delivery skipped."
     url = webhook_url.strip()
     if not url:
         return False, "No webhook URL configured."

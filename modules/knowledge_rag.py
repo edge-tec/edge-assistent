@@ -16,6 +16,7 @@ from google import genai
 from google.genai import types
 
 from config.settings import Settings
+from modules.meter import measured
 
 logger = logging.getLogger("modules.knowledge_rag")
 
@@ -74,7 +75,7 @@ class BusinessKnowledgeRAG:
         self.db_path = Path(db_path) if db_path is not None else Path(self.settings.db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._client = (
-            genai.Client(api_key=self.settings.gemini_api_key.strip(), http_options={"timeout": 12_000})
+            genai.Client(api_key=self.settings.gemini_api_key.strip(), http_options={"timeout": 12_000, "retry_options": {"attempts": 1}})
             if self.settings.gemini_api_key.strip()
             else None
         )
@@ -129,7 +130,8 @@ class BusinessKnowledgeRAG:
         if not self._client:
             return None
         try:
-            resp = self._client.models.embed_content(
+            resp = measured(self._client.models.embed_content,
+                _key=self.settings.gemini_api_key, _db_path=self.settings.db_path,
                 model=EMBED_MODEL,
                 contents=formatted_text,
                 config=types.EmbedContentConfig(output_dimensionality=EMBED_DIM),

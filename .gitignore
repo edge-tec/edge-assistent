@@ -18,3 +18,14 @@ generated_images/
 yt_token.json
 youtube_token.json
 youtube_client_secrets.json
+
+# Local release archives
+/releases/*.bundle
+
+.voice-local/
+
+*.sqlite*
+*.speaker*
+*.backups/
+
+/releases/*.tar.gz

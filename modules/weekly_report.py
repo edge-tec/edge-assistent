@@ -353,7 +353,7 @@ class WeeklyReportEngine:
                     "- top_3_next_week_actions: list of 3 concrete, high-ROI Bangladeshi Bangla actions for next week\n"
                     "- voice_script_bangla: 4-5 smooth spoken Bangladeshi Bangla sentences (no markdown, no bullets) starting with 'বস,' for a Telegram voice note."
                 )
-                brain = GeminiBrain(api_key=self.settings.gemini_api_key, model=self.settings.gemini_model)
+                brain = GeminiBrain(api_key=self.settings.gemini_api_key, model=self.settings.gemini_model, db_path=self.settings.db_path)
                 parsed = brain.generate_structured(prompt=prompt, schema=WeeklyBriefingAI, temperature=0.5)
                 ai_summary = parsed.model_dump()
             except Exception as exc:

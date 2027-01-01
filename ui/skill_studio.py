@@ -9,14 +9,15 @@ from dataclasses import replace
 import streamlit as st
 
 from modules.gemini_client import GeminiBrain
-from modules.video_skills import Skill, catalog, history, read_pack, save, selected, set_default
+from modules.video_skills import Skill, catalog, history, read_pack, save, restore, set_default
+from ui.skill_learning import chooser,marketplace,local_reference,learning_panel
 from modules import skill_video as film
 
 
 def brain(cfg):
     if not cfg.gemini_api_key:
         raise ValueError("Settings থেকে Gemini API key যোগ করুন।")
-    return GeminiBrain(cfg.gemini_api_key,cfg.gemini_model,timeout_ms=100000)
+    return GeminiBrain(cfg.gemini_api_key,cfg.gemini_model,timeout_ms=100000, db_path=cfg.db_path)
 
 
 def activate(key):
@@ -26,15 +27,12 @@ def activate(key):
 
 def studio_selector(cfg):
     packs = catalog(cfg.db_path)
-    default = selected(cfg)
-    keys = [""] + list(packs)
-    key = st.selectbox("Video skill", keys, index=keys.index(default.key if default else ""),
-                       format_func=lambda k: packs[k].name if k else "Standard · no skill", key="video_pack")
-    if key and packs[key].mode != "standard":
+    key = chooser(cfg,packs)
+    if key in packs and packs[key].mode != "standard":
         st.info("এই স্কিলের জন্য আলাদা ধাপে রেফারেন্স ও প্রিভিউ যাচাই করতে হয়।")
         st.button("Open in Skill Studio", on_click=activate, args=(key,), type="primary")
         st.stop()
-    if key:
+    if key in packs:
         st.caption(f"Revision {packs[key].revision} · স্ক্রিপ্ট ও দৃশ্যের নির্দেশনা Gemini-তে পাঠানো হবে।")
     return key
 
@@ -63,10 +61,7 @@ def manage(cfg,packs):
         if st.button("Save new skill",type="primary"):
             create(cfg,name,body,mode)
     with st.expander("Automatic use · Video Studio, assistant jobs & scheduled scripts"):
-        default=selected(cfg)
-        keys=[""]+[k for k,p in packs.items() if p.mode=="standard"]
-        k=st.selectbox("Default skill",keys,index=keys.index(default.key if default else ""),
-                       format_func=lambda k:packs[k].name if k else "Off")
+        k=chooser(cfg,packs,default=True)
         st.caption("নতুন স্ক্রিপ্টের জন্য প্রযোজ্য। 3D ও রেফারেন্স বিশ্লেষণে আলাদা অনুমোদন লাগে।")
         if st.button("Save default"):
             set_default(cfg.db_path,k)
@@ -102,7 +97,15 @@ def style_lab(cfg,pack):
 
 
 def guided(cfg,pack):
-    state=st.session_state.setdefault(f"work_{pack.key}_{pack.revision}",{})
+    available = {k:p for k,p in catalog(cfg.db_path).items() if p.mode=="standard"}
+    extras = st.multiselect("3D প্রিভিউর জন্য সহায়ক স্কিল",list(available),max_selections=3,
+                            format_func=lambda k:available[k].name,key="extra_"+pack.key) if available else []
+    trace = [dict(key=p.key,name=p.name,revision=p.revision) for p in [pack,*[available[k] for k in extras]]]
+    if extras:
+        pack = replace(pack,body=pack.body+"\nSupporting style references only:\n"+
+                       "\n".join(available[k].context() for k in extras))
+    trace_id = hashlib.sha256(json.dumps(trace).encode()).hexdigest()[:18]
+    state=st.session_state.setdefault("work_"+trace_id,{})
     st.info("স্থানীয় CPU রেন্ডার · বক্স, সিলিন্ডার ও গোলক দিয়ে সরল 3D মডেল, ক্যামেরা ও ছায়া। ফটোরিয়াল PBR বা HDRI নেই। চূড়ান্ত রেন্ডারের আগে দৃশ্য যাচাই করুন।")
     explainer=pack.key=="explainer"
     if st.button("৭টি বাংলা আইডিয়া তৈরি করুন"):
@@ -113,15 +116,18 @@ def guided(cfg,pack):
     wide=left.selectbox("Format", [False] if explainer else [False,True],format_func=lambda v:"16:9 · 1080p" if v else "9:16 · 1080p")
     length=right.number_input("Target seconds",10,600,45 if explainer else 90,5)
     notes=st.text_area("যাচাই করা তথ্য, উৎস ও দৃশ্যের নির্দেশনা",key="notes_"+pack.key)
+    fmt="long" if wide else "short"
     if st.button("বাংলা স্ক্রিপ্ট তৈরি করুন",type="primary"):
         if not topic.strip():
             raise ValueError("বিষয় লিখুন।")
+        from modules.skill_learning import examples,guidance
         with st.spinner("Writing script…"):
-            story=brain(cfg).generate_structured(prompt=pack.context()+f"\nTopic: {topic}. Evidence: {notes}. "
+            story=brain(cfg).generate_structured(prompt=pack.context()+examples(cfg.db_path,fmt)+guidance(cfg,fmt)+f"\nTopic: {topic}. Evidence: {notes}. "
                 f"Write an original {length}s Bangla narration, about {round(length*2.35)} words, "
                 f"{min(32,max(3,length//5))} shots, one paragraph each, 3 hooks, flag unverified facts. No branding.",
                 schema=film.Story)
         state["story"]=story
+        state["generated_for"]=(topic.strip(),fmt)
         state["draft_id"]=uuid.uuid4().hex
     story=state.get("story")
     if story:
@@ -130,13 +136,14 @@ def guided(cfg,pack):
             for line in story.hooks+story.facts_to_check:
                 st.text(line)
     text=st.text_area("স্ক্রিপ্ট · প্রতি লাইনে একটি দৃশ্য",value="\n".join(story.narration) if story else "",
-        height=190,key="script_"+pack.key+state.get("draft_id",""))
+        height=190,key="script_"+trace_id+state.get("draft_id",""))
     st.download_button("Download voice script",text,file_name="voice-script.txt",disabled=not text.strip())
     voice=st.file_uploader("নিজের ভয়েসওভার · MP3 / WAV" + (" (required)" if pack.key=="documentary" else " · খালি রাখলে AI voice"),type=["mp3","wav"])
     sub=st.file_uploader("SRT · থাকলে এর লেখা ও সময় ব্যবহার হবে",type=["srt"])
     cues=film.read_srt(sub.getvalue()) if sub else None
     if voice and not cues and st.button("Transcribe voice with Gemini · replace script"):
         state["story"]=film.transcribe(brain(cfg),voice.getvalue(),voice.name)
+        state.pop("generated_for",None)
         state["draft_id"]=uuid.uuid4().hex
         st.rerun()
     if cues and not voice:
@@ -149,6 +156,10 @@ def guided(cfg,pack):
         lines=[x.strip() for x in text.splitlines() if x.strip()]
         if voice:
             st.caption("SRT ছাড়া শব্দসংখ্যা ধরে সময় ভাগ করা হবে।")
+        if story and state.get("generated_for")==(topic.strip(),fmt) and len(lines)<=32:
+            from modules.skill_learning import narration_changes
+            from ui.skill_learning import review_changes
+            review_changes(cfg,fmt,narration_changes(story.narration,lines))
     refs=st.file_uploader("Style reference · সর্বোচ্চ ৫টি ফ্রেম",type=["jpg","jpeg","png","webp"],accept_multiple_files=True)
     clip=st.file_uploader("Reference MP4 · up to 10 MB",type=["mp4"])
     if len(refs)>5:
@@ -181,7 +192,7 @@ def guided(cfg,pack):
         progress=st.progress(0)
         settings=replace(cfg,dry_run=True,content_language="Bangla",tts_voice=cfg.tts_voice if cfg.tts_voice.startswith("bn-") else "bn-BD-NabanitaNeural")
         state["output"]=film.render(settings,pack,state["shots"],lines,wide,voice.getvalue() if voice else None,cues,progress.progress,
-            title=story.title if story else topic.strip(),topic=topic.strip())
+            title=story.title if story else topic.strip(),topic=topic.strip(),skills=trace)
         progress.empty()
     if state.get("output"):
         folder=state["output"]
@@ -197,7 +208,12 @@ def render_skills(cfg):
     if "next_skill" in st.session_state:
         st.session_state.skill_choice=st.session_state.pop("next_skill")
     try:
+        marketplace(cfg,packs)
         manage(cfg,packs)
+        local_reference(cfg)
+        learning_panel(cfg)
+        if st.session_state.get("skill_choice") not in packs:
+            st.session_state.pop("skill_choice",None)
         key=st.selectbox("Choose skill",list(packs),key="skill_choice",format_func=lambda k:packs[k].name)
         pack=packs[key]
         st.caption(f"{pack.mode.upper()} · Revision {pack.revision}")
@@ -207,9 +223,12 @@ def render_skills(cfg):
             if pack.revision>1:
                 versions=history(cfg.db_path,key)
                 old=st.selectbox("Earlier revision",versions[:-1],format_func=lambda v:f"Revision {v.revision}")
+                from difflib import unified_diff
+                st.code("\n".join(unified_diff(old.body.splitlines(),pack.body.splitlines(),
+                    fromfile=f"v{old.revision}",tofile=f"v{pack.revision}",lineterm="")),language="diff")
                 st.download_button("Download earlier revision",old.body,file_name=f"skill-v{old.revision}.md")
                 if st.button("Restore as new revision"):
-                    save(cfg.db_path,replace(pack,body=old.body))
+                    restore(cfg.db_path,pack,old.revision)
                     st.rerun()
             if st.button("Save revision"):
                 save(cfg.db_path,replace(pack,body=body))

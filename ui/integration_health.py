@@ -1,14 +1,8 @@
 """Show verified service access without rendering provider responses."""
 import streamlit as st
-from modules.integration_status import integration_status
+from modules.integration_status import integration_status, SERVICES, DETAIL
 
-LABELS = {
-    "gemini_ai":"Gemini · text generation", "youtube_data":"YouTube Data · channel",
-    "youtube_oauth":"YouTube OAuth · channel", "pixabay":"Pixabay · video search",
-    "pexels":"Pexels · video list", "facebook_page":"Facebook · page",
-    "instagram":"Instagram · account", "telegram":"Telegram · chat",
-    "whatsapp":"WhatsApp · phone", "smtp_email":"SMTP · configuration only",
-}
+LABELS = {key: item[0] for key,item in SERVICES.items()}
 STATUS = {
     "connected": "🟢 Connected",
     "unverified": "🟡 Unverified",
@@ -21,22 +15,12 @@ STATUS = {
     "invalid_response": "🟡 Unverified",
     "needs_oauth": "🔴 Access Denied",
 }
-MEANINGS = {
-    "connected": "লাইভ যাচাই সফল",
-    "unverified": "সেটিংস আছে, যাচাই হয়নি",
-    "rate_limited": "অনুরোধের সীমা পূর্ণ",
-    "access_denied": "অনুমতি পাওয়া যায়নি",
-    "missing": "কনফিগারেশন অসম্পূর্ণ",
-    "timeout": "নেটওয়ার্ক যাচাই অসম্পূর্ণ",
-    "network_error": "নেটওয়ার্ক যাচাই অসম্পূর্ণ",
-    "invalid_response": "যাচাই অসম্পূর্ণ",
-    "needs_oauth": "অনুমতি পাওয়া যায়নি (পুনরায় সাইন ইন করুন)",
-}
+MEANINGS = DETAIL
 
 
 def render_health(settings):
     with st.expander("API ও Integration Status", expanded=True):
-        st.caption("সেভ করা সেটিংস পরীক্ষা করুন। Gemini-তে ছোট একটি টেক্সট অনুরোধ ও অন্য সেবায় তথ্য পড়ার অনুরোধ যাবে। কোনো পোস্ট বা মেসেজ পাঠানো হবে না।")
+        st.caption("সেভ করা সেটিংস পরীক্ষা করুন। Gemini-তে ছোট একটি টেক্সট অনুরোধ ও অন্য সেবায় তথ্য পড়ার অনুরোধ যাবে। Gemini কোটা লাগতে পারে। কোনো পোস্ট বা মেসেজ পাঠানো হবে না।")
         live = st.button("⚡ One-Click Test All APIs", type="primary", icon=":material/network_check:", key="integration_check")
         with st.spinner("সংযোগ যাচাই হচ্ছে…"):
             report = integration_status(settings, live=live)

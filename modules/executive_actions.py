@@ -102,7 +102,7 @@ class ExecutiveActionEngine:
         for model_name in models:
             try:
                 think_lvl = "LOW" if any(t in model_name for t in ("3.6-flash", "3.7-flash", "3.8-flash", "-pro")) else "MINIMAL"
-                resp = measured(self._client.models.generate_content, _key=self.settings.gemini_api_key,
+                resp = measured(self._client.models.generate_content, _key=self.settings.gemini_api_key, _db_path=self.settings.db_path,
                     model=model_name,
                     contents=full_prompt,
                     config=types.GenerateContentConfig(

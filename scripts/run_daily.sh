@@ -1,30 +1,23 @@
 #!/usr/bin/env bash
-# Daily automated video generation wrapper for Ubuntu Linux VPS cron jobs.
-# Uses flock to prevent overlapping runs and logs all output with timestamps.
-
+# Daily Linux/macOS cron job. Keep the file lock for the CLI's entire lifetime.
 set -euo pipefail
+PROJECT_DIR="${PROJECT_DIR:-$(cd "$(dirname "$0")/.." && pwd)}"
+cd "$PROJECT_DIR"
+mkdir -p logs
+"${VENV_PYTHON:-.venv/bin/python}" - >> "logs/pipeline_$(date +%F).log" 2>&1 <<'PY'
+from datetime import datetime
+from pathlib import Path
+import fcntl
+import os
+import sys
 
-PROJECT_DIR="${PROJECT_DIR:-/opt/ai-video-pipeline}"
-VENV_PYTHON="${PROJECT_DIR}/.venv/bin/python"
-LOG_DIR="${PROJECT_DIR}/logs"
-LOCK_FILE="/tmp/ai_video_pipeline.lock"
-
-mkdir -p "${LOG_DIR}"
-LOG_FILE="${LOG_DIR}/pipeline_$(date +%Y-%m-%d).log"
-
-cd "${PROJECT_DIR}"
-
-# src.config reads .env as data through python-dotenv.
-exec 200>"${LOCK_FILE}"
-if ! flock -n 200; then
-  echo "[$(date -Iseconds)] Another pipeline run is already active; exiting." >> "${LOG_FILE}"
-  exit 0
-fi
-
-{
-  echo "============================================================"
-  echo "[$(date -Iseconds)] Starting scheduled AI video pipeline run"
-  "${VENV_PYTHON}" "${PROJECT_DIR}/cli.py" \
-    --topics-file "${PROJECT_DIR}/topics.txt"
-  echo "[$(date -Iseconds)] Finished scheduled run"
-} >> "${LOG_FILE}" 2>&1
+with open("logs/pipeline.lock", "a") as lock:
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print(datetime.now().isoformat(), "Daily pipeline already active")
+        sys.exit(0)
+    os.set_inheritable(lock.fileno(), True)
+    print(datetime.now().isoformat(), "Starting scheduled pipeline", flush=True)
+    os.execv(sys.executable, [sys.executable, "cli.py", "--topics-file", str(Path("topics.txt").resolve())])
+PY

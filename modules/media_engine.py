@@ -20,6 +20,7 @@ import requests
 from moviepy import CompositeVideoClip, AudioFileClip, ColorClip, VideoClip, VideoFileClip, concatenate_videoclips, vfx
 
 from config.settings import Settings
+from modules.studio_tools import encode, preflight, repeated, shot_print
 from modules.free_media import FreeMediaClient
 from modules.video_checks import VideoLibrary, digest
 from modules.script_generator import GeneratedScript, ScriptScene
@@ -57,8 +58,8 @@ class EdgeTTSProvider(BaseTTSProvider):
         dest_mp3.parent.mkdir(parents=True, exist_ok=True)
 
         async def _run() -> None:
-            comm = edge_tts.Communicate(text=cleaned, voice=self._voice, rate=self._rate)
-            await comm.save(str(dest_mp3))
+            comm = edge_tts.Communicate(text=cleaned, voice=self._voice, rate=self._rate, boundary="WordBoundary")
+            await comm.save(str(dest_mp3),str(dest_mp3)+".words")
 
         try:
             asyncio.get_running_loop()
@@ -85,11 +86,16 @@ class ClonedOrEdgeTTSProvider(BaseTTSProvider):
                 logger.info("MediaEngine using saved Cloned Voice '%s' (%s).", default_profile.name, cloned_id)
 
         self.voice_id = cloned_id
+        self.edge_voice = settings.tts_voice
+        if settings.content_language.casefold() in ("bangla","bengali","বাংলা","bn") and not self.edge_voice.lower().startswith("bn-"):
+            self.edge_voice = "bn-BD-PradeepNeural"
+        elif settings.content_language.casefold()=="english" and self.edge_voice.lower().startswith("bn-"):
+            self.edge_voice = "en-US-AndrewNeural"
         self._engine = VoiceoverGenerator(
             gemini_api_key=settings.gemini_api_key,
             provider="cloned" if cloned_id else "edge",
             cloned_voice_id=cloned_id,
-            edge_voice=settings.tts_voice,
+            edge_voice=self.edge_voice,
         )
 
     def synthesize(self, text: str, output_stem: Path) -> tuple[Path, float]:
@@ -105,6 +111,8 @@ class StockClient:
         self._timeout = timeout
         self._used_ids: set[str] = set()
         self.sources = {}
+        self.frames = []
+        self.rejected = set()
 
     @staticmethod
     def _rank(hit, asset, query, orientation, duration):
@@ -146,6 +154,10 @@ class StockClient:
                     uid = ("pb_" if pixabay else "px_") + str(hit.get("id"))
                     if not hit.get("id") or uid in self._used_ids or uid in restricted:
                         continue
+                    tags = (hit.get("tags") or hit.get("url") or "").lower()
+                    terms = set(re.findall("[a-z0-9]+",query.casefold())) - {"video","footage","shot","4k"}
+                    if terms and tags and not terms.intersection(re.findall("[a-z0-9]+",tags)):
+                        continue
                     assets = (hit.get("videos") or {}).values() if pixabay else hit.get("video_files",[])
                     for asset in assets:
                         url = asset.get("url" if pixabay else "link")
@@ -156,14 +168,27 @@ class StockClient:
                         except (TypeError,ValueError):
                             continue
                         candidates.append((score,uid,url,hit))
-                for score, uid, url, hit in sorted(candidates,key=lambda item:item[0],reverse=True)[:3]:
+                # Try different shots before different encodings of the same shot.
+                distinct = {}
+                for entry in sorted(candidates,key=lambda item:item[0],reverse=True):
+                    distinct.setdefault(entry[1],entry)
+                for score, uid, url, hit in list(distinct.values())[:4]:
+                    if uid in self.rejected:
+                        continue
                     try:
                         self._download(url,dest_mp4)
+                        frames = shot_print(dest_mp4,hit.get("duration")) if dest_mp4.exists() else []
+                        if dest_mp4.exists() and (not frames or repeated(frames,self.frames)):
+                            self.rejected.add(uid)
+                            continue
+                        self.frames.append(frames)
                     except (OSError,requests.RequestException) as exc:
                         logger.warning("%s download failed (%s)",provider,type(exc).__name__)
                         continue
                     self._used_ids.add(uid)
                     self.sources[dest_mp4.name] = {"provider":provider,"id":uid,"query":query,
+                        "frames":frames,"license":provider+" provider terms",
+                        "license_page":"https://pixabay.com/service/license-summary/" if pixabay else "https://www.pexels.com/license/",
                         "page":hit.get("pageURL" if pixabay else "url",""),"match_score":round(score,1),
                         "clip_seconds":hit.get("duration"),"scene_seconds":round(duration,2)}
                     return dest_mp4
@@ -243,7 +268,13 @@ class MediaEngine:
         library = VideoLibrary(self._settings)
         with library.db.connect() as db:
             restricted = {row[0] for row in db.execute("SELECT source FROM restricted_sources")}
-        signature = [script.format, self._settings.tts_voice, self._settings.use_cloned_voice,
+        pending = run_dir/"pending.json"
+        staging = temp_dir/"pending.tmp"
+        staging.write_text(json.dumps(dict(script=script.model_dump(),skills=script._skills,profile=self._settings.video_profile,
+            footage_only=self._settings.footage_only,transition=self._settings.transition,
+            language=self._settings.content_language),ensure_ascii=False),encoding="utf8")
+        staging.replace(pending)
+        signature = ["word-timing-v2",script.format,self._settings.content_language,self._settings.tts_voice, self._settings.use_cloned_voice,
                      getattr(self._tts, "voice_id", "") if isinstance(self._tts, ClonedOrEdgeTTSProvider) else "",
                      self._settings.ai_visuals_mode, self._settings.footage_only]
         require_visuals = require_visuals or self._settings.footage_only
@@ -263,6 +294,8 @@ class MediaEngine:
         # Reserve later shots before replacing an earlier scene on retry.
         reserved = {(v.get("source") or {}).get("id") for v in completed.values()
                     if v.get("signature")==signature}
+        stock.frames = [v["source"]["frames"] for v in completed.values()
+                        if v.get("signature")==signature and (v.get("source") or {}).get("frames")]
         for idx,scene in enumerate(script.scenes,1):
             saved = completed.get(str(idx))
             if (saved and saved.get("signature") == signature and saved["scene"] == scene.model_dump()
@@ -272,11 +305,15 @@ class MediaEngine:
                        for f,checksum in zip(files,saved["checksums"])):
                     scene_items.append(_SceneMedia(scene,files[0],saved["duration"],files[1],files[2]))
                     if saved["source"]:
-                        stock.sources[files[1].name] = saved["source"]
+                        stock.sources[(files[1] or files[2]).name] = saved["source"]
                         stock._used_ids.add(saved["source"]["id"])
+                        free_media._used_ids.add(saved["source"]["id"])
                     continue
             if saved:
-                reserved.discard((saved.get("source") or {}).get("id"))
+                old_source = saved.get("source") or {}
+                reserved.discard(old_source.get("id"))
+                if old_source.get("frames") in stock.frames:
+                    stock.frames.remove(old_source["frames"])
             audio_path, duration = self._tts.synthesize(
                 scene.narration,
                 temp_dir / f"scene_{idx:02d}_voice",
@@ -292,7 +329,7 @@ class MediaEngine:
                     dest_mp4=temp_dir / f"scene_{idx:02d}_clip.mp4",
                 )
 
-            if clip_path is None and self._settings.ai_visuals_mode != "always":
+            if not self._settings.footage_only and clip_path is None and self._settings.ai_visuals_mode != "always":
                 photo_path, photo_meta = free_media.fetch_photo(
                     primary=scene.visual_query,
                     fallback=scene.fallback_query,
@@ -303,7 +340,11 @@ class MediaEngine:
                 if photo_path is not None:
                     img_path = photo_path
                     if photo_meta:
-                        stock.sources[photo_path.name] = photo_meta
+                        photo_meta["sha256"] = digest(photo_path)
+                        if any(photo_meta["sha256"]==s.get("sha256") for s in stock.sources.values()):
+                            img_path = None
+                        else:
+                            stock.sources[photo_path.name] = photo_meta
 
             if not self._settings.footage_only and clip_path is None and img_path is None and self._ai_img is not None and self._settings.ai_visuals_mode in ("fallback", "always"):
                 img_path = self._ai_img.generate_scene_image(
@@ -322,7 +363,7 @@ class MediaEngine:
                 completed[str(idx)] = {"signature":signature,"scene":scene.model_dump(),"duration":duration,
                     "files":[f.name if f else None for f in files],
                     "checksums":[digest(f) if f else None for f in files],
-                    "source":stock.sources.get(clip_path.name) if clip_path else None}
+                    "source":stock.sources.get((clip_path or img_path).name)}
                 staging = checkpoint.with_suffix(".tmp")
                 staging.write_text(json.dumps(completed))
                 staging.replace(checkpoint)
@@ -330,6 +371,40 @@ class MediaEngine:
         if require_visuals and any(not i.video_path and not i.image_path for i in scene_items):
             raise MissingVisuals([i for i,item in enumerate(scene_items,1) if not item.video_path and not item.image_path],run_dir)
 
+        slug = re.sub(r"[^a-zA-Z0-9]+", "_", script.title.lower()).strip("_")[:40] or "video"
+        raw_mp4 = temp_dir / f"{slug}_raw.mp4"
+        final_mp4 = run_dir / f"{slug}.mp4"
+
+        transition = self._settings.transition
+        if transition not in ("cut","fade","dissolve"):
+            transition = "cut" if is_short else "dissolve"
+        # A failed final mix can reuse the exact pre-caption edit, including decoder timing.
+        cache = temp_dir/"base.json"
+        key = [transition,width,height,fps,[completed.get(str(i),{}).get("checksums") for i in range(1,len(scene_items)+1)]]
+        previous = {}
+        if cache.is_file() and raw_mp4.is_file():
+            try:
+                previous = json.loads(cache.read_text())
+            except (ValueError,OSError):
+                pass
+        complete = all(i.video_path or i.image_path for i in scene_items)
+        if (complete and isinstance(previous,dict) and previous.get("key")==key
+                and previous.get("sha")==digest(raw_mp4) and len(previous.get("seconds",[]))==len(scene_items)):
+            for item,seconds in zip(scene_items,previous["seconds"]):
+                item.duration = seconds
+        else:
+            self._assemble_base_mp4(scene_items, width, height, fps, temp_dir, raw_mp4, transition)
+            if all(i.video_path or i.image_path for i in scene_items) and raw_mp4.is_file():
+                staging = cache.with_suffix(".tmp")
+                staging.write_text(json.dumps(dict(key=key,sha=digest(raw_mp4),seconds=[s.duration for s in scene_items])))
+                staging.replace(cache)
+        if require_visuals:
+            invalid = [str(i) for i,item in enumerate(scene_items,1) if not item.video_path and not item.image_path]
+            if invalid:
+                for key in invalid:
+                    completed.pop(key,None)
+                checkpoint.write_text(json.dumps(completed))
+                raise MissingVisuals(invalid,run_dir)
         # Build SRT + Viral Word-by-Word ASS subtitles
         legacy_assets = [
             LegacySceneAsset(
@@ -349,7 +424,7 @@ class MediaEngine:
         ]
 
         srt_path = generate_srt(legacy_assets, run_dir / "subtitles.srt", max_chars_per_cue=34 if is_short else 52)
-        sub_font = "Noto Sans Bengali" if self._settings.content_language.lower() == "bangla" else "Arial"
+        sub_font = "Noto Sans Bengali" if self._settings.content_language.casefold() in ("bangla","bengali","বাংলা","bn") else "Arial"
         if self._settings.subtitle_style == "viral":
             burn_sub = generate_viral_ass(
                 scene_assets=legacy_assets,
@@ -364,31 +439,9 @@ class MediaEngine:
         else:
             burn_sub = srt_path
 
-        slug = re.sub(r"[^a-zA-Z0-9]+", "_", script.title.lower()).strip("_")[:40] or "video"
-        raw_mp4 = temp_dir / f"{slug}_raw.mp4"
-        final_mp4 = run_dir / f"{slug}.mp4"
-
-        transition = self._settings.transition
-        if transition not in ("cut","fade","dissolve"):
-            transition = "cut" if is_short else "dissolve"
-        self._assemble_base_mp4(scene_items, width, height, fps, temp_dir, raw_mp4, transition)
-        if require_visuals:
-            invalid = [str(i) for i,item in enumerate(scene_items,1) if not item.video_path and not item.image_path]
-            if invalid:
-                for key in invalid:
-                    completed.pop(key,None)
-                checkpoint.write_text(json.dumps(completed))
-                raise MissingVisuals(invalid,run_dir)
         effective_bgm = self._settings.bgm_path
-        if (not effective_bgm or not effective_bgm.is_file()) and (
-            self._settings.freesound_api_key or self._settings.enable_openverse
-        ):
-            bgm_query = f"{self._settings.channel_niche} ambient instrumental background music"
-            fetched_bgm, bgm_meta = free_media.fetch_bgm(bgm_query, temp_dir / "auto_bgm.mp3")
-            if fetched_bgm and fetched_bgm.is_file():
-                effective_bgm = fetched_bgm
-                if bgm_meta:
-                    logger.info("Auto-selected royalty-free BGM from %s: %s", bgm_meta.get("provider"), bgm_meta.get("name"))
+        if not effective_bgm or not effective_bgm.is_file():
+            effective_bgm = None
 
         self._postprocess_ffmpeg(
             raw_mp4=raw_mp4,
@@ -400,17 +453,21 @@ class MediaEngine:
             final_mp4=final_mp4,
         )
 
-        sources = {"transition":transition, "profile":self._settings.video_profile,
+        from src.subtitles import speech_marks
+        sources = {"skills":script._skills,"script_check":preflight(script.scenes,self._settings.video_profile if self._settings.video_profile!="auto" else script.format),
+                   "word_timed_scenes":[i for i,item in enumerate(legacy_assets,1) if speech_marks(item)],
+                   "transition":transition, "profile":self._settings.video_profile,
                    "scene_seconds":[round(item.duration,2) for item in scene_items],
                    "stock":list(stock.sources.values()),
-                   "generated_images":sum(bool(i.image_path) for i in scene_items),
+                   "generated_images":sum(bool(i.image_path and i.image_path.name not in stock.sources) for i in scene_items),
                    "missing_visuals":sum(not i.video_path and not i.image_path for i in scene_items),
                    "voice":"cloned or synthesized" if self._settings.use_cloned_voice else "synthesized",
-                   "music":self._settings.bgm_path.name if self._settings.bgm_path else None,
+                   "music":effective_bgm.name if effective_bgm else None,
                    "music_sha":digest(self._settings.bgm_path) if self._settings.bgm_path and self._settings.bgm_path.is_file() else None,
                    "watermark":self._settings.watermark_path.name if self._settings.watermark_path else None}
         library.scan(final_mp4,sources)
         (run_dir/"script.json").write_text(script.model_dump_json(indent=2),encoding="utf-8")
+        pending.unlink(missing_ok=True)
         shutil.rmtree(temp_dir, ignore_errors=True)
         total_dur = sum(s.duration for s in scene_items)
         logger.info("Rendered unified MP4 -> %s (%.1fs)", final_mp4, total_dur)
@@ -435,7 +492,7 @@ class MediaEngine:
             for idx, item in enumerate(scene_items):
                 audio = AudioFileClip(str(item.audio_path))
                 opened_a.append(audio)
-                dur = max(0.5, float(audio.duration))
+                item.duration = dur = float(audio.duration)
 
                 visual: VideoClip | None = None
                 if item.video_path and item.video_path.exists():
@@ -554,10 +611,10 @@ class MediaEngine:
             filters.append(f"[{v_cur}]subtitles='{escaped_sub}':force_style='{style}'[v_out]")
 
         if bgm_idx is not None:
-            filters.append("[0:a]asplit=2[v_main][v_sc]")
-            filters.append(f"[{bgm_idx}:a]volume=0.20[bgm_v]")
-            filters.append("[bgm_v][v_sc]sidechaincompress=threshold=0.03:ratio=8:attack=120:release=450[bgm_d]")
-            filters.append("[v_main][bgm_d]amix=inputs=2:duration=first:normalize=0[a_out]")
+            filters.append("[0:a]loudnorm=I=-16:TP=-2:LRA=9,aresample=48000,asplit=2[v_main][v_sc]")
+            filters.append(f"[{bgm_idx}:a]loudnorm=I=-26:TP=-4:LRA=8,aresample=48000[bgm_v]")
+            filters.append("[bgm_v][v_sc]sidechaincompress=threshold=0.025:ratio=5:attack=25:release=380[bgm_d]")
+            filters.append("[v_main][bgm_d]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.94:level=0:latency=1[a_out]")
             audio_map = "[a_out]"
             audio_args = ["-c:a", "aac", "-b:a", "192k"]
         else:
@@ -587,7 +644,7 @@ class MediaEngine:
             "+faststart",
             str(staged),
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        res = encode(cmd)
         if res.returncode != 0 or not staged.is_file() or not staged.stat().st_size:
             raise RuntimeError(f"Video post-processing failed. Raw video retained at {raw_mp4}. {res.stderr[-300:]}")
         staged.replace(final_mp4)
