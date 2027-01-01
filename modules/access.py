@@ -59,12 +59,30 @@ def configured():
         return bool(db.execute("SELECT 1 FROM admin").fetchone())
 
 
+def totp_enabled() -> bool:
+    with store() as db:
+        row = db.execute("SELECT seed FROM admin").fetchone()
+        return bool(row and row[0])
+
+
 def derive(password, salt):
     return hashlib.scrypt(password.encode(), salt=salt, n=2**17, r=8, p=1, maxmem=256*1024**2)
 
 
 def otp(seed, step):
     return TOTP(seed, 6, SHA1(), 30).generate(step * 30).decode()
+
+
+def enroll_password_only(password, reset=False):
+    if len(password) < 12 or len(password) > 256:
+        raise ValueError(f"Password must be 12–256 characters (got {len(password)}).")
+    salt = secrets.token_bytes(16)
+    digest = derive(password, salt)
+    with store() as db:
+        if reset:
+            db.execute("DELETE FROM admin")
+            db.execute("DELETE FROM tokens")
+        db.execute("INSERT INTO admin VALUES(1,?,?,?,0,0,0)", (salt, digest, b""))
 
 
 def enroll(password, seed, code, reset=False):
@@ -104,8 +122,8 @@ def issue(db, scope, seconds):
     return token
 
 
-def login(password, code):
-    if not (1 <= len(password) <= 256 and len(code) == 6 and code.isascii() and code.isdigit()):
+def login(password, code=""):
+    if not (1 <= len(password) <= 256):
         return None
     with store() as db:
         db.execute("BEGIN IMMEDIATE")
@@ -114,11 +132,20 @@ def login(password, code):
         if not row or row[5] > now:
             return None
         salt, digest, seed, last, failures, _ = row
-        step = int(now) // 30
-        valid = next((i for i in (step,step-1,step+1) if i > last and hmac.compare_digest(otp(seed,i),code)), None)
-        if hmac.compare_digest(derive(password,salt),digest) and valid is not None:
-            db.execute("UPDATE admin SET failures=0,blocked=0,last_step=?", (valid,))
-            return issue(db, "admin", 8*3600)
+        pw_ok = hmac.compare_digest(derive(password, salt), digest)
+        if not seed:
+            # Password-only mode (2-step disabled)
+            if pw_ok:
+                db.execute("UPDATE admin SET failures=0,blocked=0")
+                return issue(db, "admin", 8*3600)
+        else:
+            code = "".join(str(code or "").split())
+            if len(code) == 6 and code.isascii() and code.isdigit():
+                step = int(now) // 30
+                valid = next((i for i in (step, step-1, step+1) if i > last and hmac.compare_digest(otp(seed, i), code)), None)
+                if pw_ok and valid is not None:
+                    db.execute("UPDATE admin SET failures=0,blocked=0,last_step=?", (valid,))
+                    return issue(db, "admin", 8*3600)
         failures += 1
         db.execute("UPDATE admin SET failures=?,blocked=?", (failures % 5, now+300 if failures >= 5 else 0))
         return None
@@ -146,7 +173,9 @@ def main():
     import argparse
     parser = argparse.ArgumentParser()
     parser.add_argument("command", choices=["setup","reset","revoke-all"])
-    command = parser.parse_args().command
+    parser.add_argument("--2fa", dest="use_2fa", action="store_true", help="Enable Google Authenticator 2-step TOTP")
+    args = parser.parse_args()
+    command = args.command
     if command == "revoke-all":
         with store() as db:
             db.execute("DELETE FROM tokens")
@@ -160,6 +189,10 @@ def main():
         raise SystemExit(f"Password must be 12–256 characters (entered {len(password)}). Try again.")
     if password != getpass.getpass("Repeat password: "):
         raise SystemExit("Passwords differ.")
+    if not args.use_2fa:
+        enroll_password_only(password, command == "reset")
+        print("Admin enrolled (password-only, 2-step disabled). Sign in with your password.")
+        return
     seed = os.urandom(20)
     b32 = base64.b32encode(seed).decode()
     print(f"Server UTC time: {time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime())}")
@@ -169,7 +202,7 @@ def main():
         try:
             code = input(f"Current 6-digit code (attempt {attempt}/3): ").strip()
             enroll(password, seed, code, command == "reset")
-            print("Admin enrolled. Sign in with the next code.")
+            print("Admin enrolled with 2FA. Sign in with the next code.")
             return
         except ValueError as exc:
             print(f"Error: {exc}")

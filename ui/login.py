@@ -30,13 +30,15 @@ def _login_form():
         st.code(".venv/bin/python -m modules.access setup", language="bash")
         st.button("Check setup")
         st.stop()
+    needs_2fa = access.totp_enabled()
     with st.form("admin_login", clear_on_submit=True):
-        password = st.text_input("Admin password",type="password",max_chars=256)
-        code = st.text_input("Authenticator code",type="password",max_chars=6)
-        if st.form_submit_button("Sign in",type="primary"):
-            session = access.login(password,code)
+        password = st.text_input("Admin password", type="password", max_chars=256)
+        code = st.text_input("Authenticator code", type="password", max_chars=6) if needs_2fa else ""
+        if st.form_submit_button("Sign in", type="primary"):
+            session = access.login(password, code)
             if session:
                 st.session_state["_admin"] = session
                 st.rerun()
-            st.error("Sign-in failed. Use a fresh code. Five failed attempts lock sign-in for five minutes.")
+            msg = "Sign-in failed. Use a fresh code." if needs_2fa else "Sign-in failed. Check your password."
+            st.error(f"{msg} Five failed attempts lock sign-in for five minutes.")
     st.stop()
