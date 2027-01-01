@@ -144,6 +144,7 @@ MENU_GROUPS = [
     (
         "SYSTEM",
         [
+            ("ai_engines", "AI Engines & Failover", ":material/neurology:"),
             ("health", "Integration Health", ":material/health_and_safety:"),
             ("settings", "Settings", ":material/settings:"),
             ("ops", "System & Jobs", ":material/monitoring:"),
@@ -1039,6 +1040,91 @@ if active_page == "community":
         if settings.log_file.exists():
             lines = settings.log_file.read_text(encoding="utf-8", errors="replace").splitlines()
             st.code("\n".join(lines[-80:]), language=None)
+
+# ------------------------------------------------------------------------------
+# DEDICATED PAGE: AI Engines, Grok, Free Open APIs & Zero-Rate-Limit In-House AI
+# ------------------------------------------------------------------------------
+if active_page == "ai_engines":
+    st.subheader(":material/neurology: AI Engines, Grok, Free APIs & In-House AI (Zero Rate Limit)")
+    st.caption("এখান থেকে ১ ক্লিকে Gemini বদলে In-House Ollama (জিরো রেট লিমিট), xAI Grok, অথবা ফ্রি Groq / OpenRouter / Cerebras / Mistral / Hugging Face চালু করুন।")
+
+    _prov_opts = ["gemini", "inhouse_ollama", "grok", "groq", "openrouter", "cerebras", "mistral", "huggingface"]
+    _prov_labels = {
+        "gemini": "Gemini (Google)",
+        "inhouse_ollama": "In-House AI — Ollama (Zero Rate Limit, 100% Free)",
+        "grok": "xAI Grok (console.x.ai)",
+        "groq": "Groq Free (Llama 3.3 70B — Ultra Fast)",
+        "openrouter": "OpenRouter Free (Free Open Models)",
+        "cerebras": "Cerebras Free (Llama 3.3 70B)",
+        "mistral": "Mistral Free (mistral-small-latest)",
+        "huggingface": "Hugging Face Free (Qwen 2.5 72B)",
+    }
+
+    with st.form("ai_engines_dedicated_form"):
+        ae_primary = st.selectbox(
+            "Primary AI Engine (প্রথম পছন্দ)",
+            options=_prov_opts,
+            index=_prov_opts.index(settings.ai_primary_provider) if settings.ai_primary_provider in _prov_opts else 0,
+            format_func=lambda k: _prov_labels.get(k, k),
+        )
+        st.divider()
+        st.markdown("#### 🏠 In-House Local AI — Ollama (জিরো রেট লিমিট, সম্পূর্ণ ফ্রি)")
+        ih1, ih2, ih3 = st.columns([1.2, 1.4, 1.2])
+        with ih1:
+            ae_inhouse_on = st.checkbox("Enable In-House Ollama AI", value=settings.inhouse_llm_enabled)
+        with ih2:
+            ae_inhouse_url = st.text_input("Ollama Base URL", value=settings.inhouse_llm_url, placeholder="http://127.0.0.1:11434/v1")
+        with ih3:
+            ae_inhouse_model = st.text_input("Ollama Model", value=settings.inhouse_llm_model, placeholder="qwen2.5:7b")
+
+        st.divider()
+        st.markdown("#### ⚡ xAI Grok & Free Open APIs (অটো-ফেইলওভার)")
+        c1, c2 = st.columns(2)
+        with c1:
+            ae_grok_key = st.text_input("xAI Grok API Key (console.x.ai)", value=settings.grok_api_key, type="password")
+            ae_grok_model = st.text_input("Grok Model", value=settings.grok_model)
+            ae_groq_key = st.text_input("Groq Free API Key (console.groq.com)", value=settings.groq_api_key, type="password")
+            ae_groq_model = st.text_input("Groq Model", value=settings.groq_model)
+            ae_or_key = st.text_input("OpenRouter Free API Key (openrouter.ai)", value=settings.openrouter_api_key, type="password")
+            ae_or_model = st.text_input("OpenRouter Model", value=settings.openrouter_model)
+        with c2:
+            ae_cer_key = st.text_input("Cerebras Free API Key (cloud.cerebras.ai)", value=settings.cerebras_api_key, type="password")
+            ae_mis_key = st.text_input("Mistral Free API Key (console.mistral.ai)", value=settings.mistral_api_key, type="password")
+            ae_hf_key = st.text_input("Hugging Face Free Token (huggingface.co)", value=settings.hf_api_key, type="password")
+
+        if st.form_submit_button("💾 Save AI Engine Settings", type="primary", width="stretch"):
+            save_env_settings({
+                "AI_PRIMARY_PROVIDER": ae_primary,
+                "INHOUSE_LLM_ENABLED": "true" if ae_inhouse_on else "false",
+                "INHOUSE_LLM_URL": ae_inhouse_url.strip().rstrip("/") or "http://127.0.0.1:11434/v1",
+                "INHOUSE_LLM_MODEL": ae_inhouse_model.strip() or "qwen2.5:7b",
+                "GROK_API_KEY": ae_grok_key.strip(),
+                "GROK_MODEL": ae_grok_model.strip() or "grok-3-mini",
+                "GROQ_API_KEY": ae_groq_key.strip(),
+                "GROQ_MODEL": ae_groq_model.strip() or "llama-3.3-70b-versatile",
+                "OPENROUTER_API_KEY": ae_or_key.strip(),
+                "OPENROUTER_MODEL": ae_or_model.strip() or "meta-llama/llama-3.3-70b-instruct:free",
+                "CEREBRAS_API_KEY": ae_cer_key.strip(),
+                "MISTRAL_API_KEY": ae_mis_key.strip(),
+                "HF_API_KEY": ae_hf_key.strip(),
+            })
+            st.success(f"সেভ হয়েছে! এখন সক্রিয় Primary AI Engine: **{_prov_labels.get(ae_primary, ae_primary)}**")
+            st.rerun()
+
+    if st.button("⚡ লাইভ টেস্ট করুন (Active Failover / In-House AI)", key="test_ai_engine_btn"):
+        from modules.ai_failover import MultiProviderFailoverEngine
+        with st.spinner("লাইভ AI ইঞ্জিন টেস্ট হচ্ছে..."):
+            res = MultiProviderFailoverEngine(settings).run_chat_with_tools(
+                user_text="হ্যালো, এক বাক্যে বাংলায় নিজের পরিচয় দাও।",
+                system_instruction="You are Edge Assistant. Reply concisely in natural Bangladeshi Bangla.",
+                tools=[],
+                preferred_provider_id="" if settings.ai_primary_provider == "gemini" else settings.ai_primary_provider,
+                notify_switch=False,
+            )
+        if res:
+            st.success(f"✅ সফল ({res[1]}): {res[0]}")
+        else:
+            st.warning("কোনো Failover বা In-House AI সক্রিয় পাওয়া যায়নি। উপরে অন্তত একটি API Key দিন অথবা In-House Ollama চালু করুন।")
 
 # ------------------------------------------------------------------------------
 # TAB 7: 100% Visual Settings + 1-Click YouTube OAuth Login
