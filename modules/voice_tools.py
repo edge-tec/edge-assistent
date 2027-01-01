@@ -598,10 +598,46 @@ class VoiceToolRegistry:
             "metrics": report.get("metrics", {}),
         }
 
+    def get_connected_facebook_page(self) -> dict[str, Any]:
+        """Fetch live connected Facebook Page name, ID, category, and follower count from Meta Graph API."""
+        self.triggered_actions.append("get_connected_facebook_page()")
+        page_id = (self.settings.fb_page_id or "").strip()
+        token = (self.settings.fb_page_access_token or "").strip()
+        if not page_id or not token:
+            return {"connected": False, "message": "Facebook Page ID বা Page Access Token সেট করা নেই।"}
+        try:
+            import requests
+            r = requests.get(
+                f"https://graph.facebook.com/v21.0/{page_id}",
+                params={"fields": "id,name,category,fan_count,followers_count,link"},
+                headers={"Authorization": f"Bearer {token}"},
+                timeout=8,
+            )
+            data = r.json()
+            if r.status_code == 200 and data.get("id"):
+                return {
+                    "connected": True,
+                    "page_id": data.get("id"),
+                    "page_name": data.get("name", ""),
+                    "category": data.get("category", ""),
+                    "likes": data.get("fan_count"),
+                    "followers": data.get("followers_count"),
+                    "link": data.get("link", ""),
+                }
+            err = (data.get("error") or {}).get("message") or f"HTTP {r.status_code}"
+            return {"connected": False, "page_id": page_id, "error": err}
+        except Exception as exc:
+            return {"connected": False, "page_id": page_id, "error": str(exc)[:160]}
+
     def check_connected_platforms(self) -> dict[str, Any]:
-        """Report recent integration checks. Unverified means unknown. Direct users to Settings > Test integrations for fresh results."""
+        """Report recent integration checks including connected Facebook Page name. Direct users to Settings > Test integrations for fresh results."""
         self.triggered_actions.append("check_connected_platforms()")
-        return self.automation.check_connected_platforms()
+        res = dict(self.automation.check_connected_platforms())
+        if self.settings.fb_page_id and self.settings.fb_page_access_token:
+            fb_info = self.get_connected_facebook_page()
+            if fb_info.get("connected"):
+                res["facebook_page_info"] = fb_info
+        return res
 
     def save_business_document(
         self,
@@ -735,6 +771,7 @@ class VoiceToolRegistry:
             self.send_whatsapp_message,
             self.launch_full_campaign,
             self.generate_executive_report,
+            self.get_connected_facebook_page,
             self.check_connected_platforms,
             self.save_business_document,
             self.search_business_knowledge,

@@ -25,10 +25,11 @@ def render_health(settings):
         with st.spinner("সংযোগ যাচাই হচ্ছে…"):
             report = integration_status(settings, live=live)
         states = report["states"]
+        names = report.get("names") or {}
         st.table(
             [
                 {
-                    "Service": label,
+                    "Service": f"{label} ({names[k]})" if names.get(k) else label,
                     "স্ট্যাটাস": STATUS.get(states[k], "🟡 Unverified"),
                     "অর্থ": MEANINGS.get(states[k], "সেটিংস আছে, যাচাই হয়নি"),
                 }

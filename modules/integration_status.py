@@ -124,8 +124,9 @@ def _probe(name, values, path=None):
                 **options,
             )
         elif name in ("facebook_page","instagram","whatsapp"):
+            fields = "id,name" if name == "facebook_page" else ("id,username" if name == "instagram" else "id")
             response = requests.get("https://graph.facebook.com/v21.0/"+quote(target,safe=""),
-                                    params={"fields":"id"}, headers={"Authorization":"Bearer "+key}, **options)
+                                    params={"fields":fields}, headers={"Authorization":"Bearer "+key}, **options)
         else:
             return "unverified"
 
@@ -177,12 +178,34 @@ def _probe(name, values, path=None):
         return "unverified"
 
 
+def _probe_with_meta(name, values, path=None):
+    """Run live probe and also capture safe display name (e.g. Facebook Page name) when available."""
+    state = _probe(name, values, path)
+    display_name = ""
+    if state == "connected" and name == "facebook_page":
+        try:
+            key, target = values[0], values[-1]
+            r = requests.get(
+                "https://graph.facebook.com/v21.0/" + quote(target, safe=""),
+                params={"fields": "id,name"},
+                headers={"Authorization": "Bearer " + key},
+                timeout=(3, 5),
+                allow_redirects=False,
+            )
+            if r.status_code == 200:
+                display_name = str((r.json() or {}).get("name") or "").strip()[:80]
+        except Exception:
+            display_name = ""
+    return state, display_name
+
+
 def integration_status(cfg, live=False):
     values = credentials(cfg)
     fingerprint = hashlib.sha256(json.dumps(values,sort_keys=True).encode()).hexdigest()
     states = {k: "unverified" if all(v) else "missing" for k,v in values.items()}
     checked = None
     timings = {}
+    resolved_names = {}
     def waits():
         return {name:seconds for name,value in values.items() if all(value)
                 and (seconds:=gemini_limits.remaining(*_identity(name,value),path=cfg.db_path))}
@@ -204,6 +227,8 @@ def integration_status(cfg, live=False):
                                 checked=row[0]
                                 if isinstance(cached.get("_ms"),dict):
                                     timings={k:v for k,v in cached["_ms"].items() if type(v) is int and v>=0}
+                                if isinstance(cached.get("_names"),dict):
+                                    resolved_names={k:str(v) for k,v in cached["_names"].items() if v}
                                 for k in states:
                                     if states[k] in ("rate_limited","quota_limited") and k not in paused:
                                         ready.append(k)
@@ -217,20 +242,22 @@ def integration_status(cfg, live=False):
                     def timed(k):
                         start = time.monotonic()
                         try:
-                            state=_probe(k,values[k],cfg.db_path)
+                            state, dname = _probe_with_meta(k,values[k],cfg.db_path)
                         except Exception:
-                            state="unverified"
-                        return k,state,round((time.monotonic()-start)*1000)
+                            state, dname = "unverified", ""
+                        return k,state,round((time.monotonic()-start)*1000),dname
                     with ThreadPoolExecutor(max_workers=5) as pool:
-                        for key,state,ms in pool.map(timed,names):
+                        for key,state,ms,dname in pool.map(timed,names):
                             states[key], timings[key] = state,ms
+                            if dname:
+                                resolved_names[key] = dname
                     checked = checked if checked is not None else int(time.time())
                     for name in paused:
                         states[name]="rate_limited"
                     db.execute("""CREATE TABLE IF NOT EXISTS integration_checks
                         (id INTEGER PRIMARY KEY, fingerprint TEXT, checked INTEGER, states TEXT)""")
                     db.execute("INSERT OR REPLACE INTO integration_checks VALUES (1,?,?,?)",
-                               (fingerprint,checked,json.dumps(dict(states,_ms=timings))))
+                               (fingerprint,checked,json.dumps(dict(states,_ms=timings,_names=resolved_names))))
     paused=waits()
     for name in paused:
         states[name]="rate_limited"
@@ -249,6 +276,7 @@ def integration_status(cfg, live=False):
             "missing" if all(s=="missing" for s in results) else "unverified")
     details = {k:v=="connected" for k,v in states.items()}
     return {"mode":"dry_run" if cfg.dry_run else "live", "details":details, "states":states,
+            "names":resolved_names,
             "connected":[k for k,v in details.items() if v],
             "missing":[k for k,v in states.items() if v=="missing"],
             "checked_at":checked, "latency_ms":timings, "gemini_retry_seconds":wait,"retry_seconds":paused,"budget_retry_seconds":budget}
