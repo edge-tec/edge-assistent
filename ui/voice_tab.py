@@ -1835,9 +1835,9 @@ function startBargeInMonitor() {
       sum += v * v;
     }
     const rms = Math.sqrt(sum / buf.length);
-    if (rms > Math.max(.035, Math.min(.10, ambientRms*4))) {
+    if (rms > Math.max(.065, Math.min(.14, ambientRms * 5.5))) {
       bargeLoudFrames++;
-      if (bargeLoudFrames >= 2) {
+      if (bargeLoudFrames >= 4) {
         clearInterval(bargeTimer);
         interruptAndListen();
       }
@@ -3102,7 +3102,7 @@ function scheduleLivePcm24k(arrayBuffer) {
   src.connect(_liveMediaDest || livePlayCtx.destination);
   if (_liveBgAudioEl && _liveBgAudioEl.paused) _liveBgAudioEl.play().catch(() => {});
   const now = livePlayCtx.currentTime;
-  if (liveNextPlayTime < now + 0.02) liveNextPlayTime = now + 0.02;
+  if (liveNextPlayTime < now + 0.08) liveNextPlayTime = now + 0.08;
   src.start(liveNextPlayTime);
   liveNextPlayTime += audioBuf.duration;
   liveAudioNodes.push(src);
