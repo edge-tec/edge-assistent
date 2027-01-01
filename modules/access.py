@@ -68,16 +68,29 @@ def otp(seed, step):
 
 
 def enroll(password, seed, code, reset=False):
+    if len(password) < 12 or len(password) > 256:
+        raise ValueError(f"Password must be 12–256 characters (got {len(password)}).")
+    code = "".join(str(code).split())
+    if len(code) != 6 or not code.isascii() or not code.isdigit():
+        raise ValueError("Enter a valid 6-digit numeric code from your authenticator app.")
     step = int(time.time()) // 30
-    if len(password) < 12 or len(password) > 256 or not code.isascii() or not hmac.compare_digest(otp(seed, step), code):
-        raise ValueError("Use 12–256 characters and the current six-digit code.")
+    matched_step = next(
+        (i for i in (step, step - 1, step + 1, step - 2, step + 2) if hmac.compare_digest(otp(seed, i), code)),
+        None,
+    )
+    if matched_step is None:
+        utc_now = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())
+        raise ValueError(
+            f"6-digit code did not match (server UTC: {utc_now}). "
+            "Check that server time and phone time match, and that you added the NEW secret shown above."
+        )
     salt = secrets.token_bytes(16)
     digest = derive(password, salt)
     with store() as db:
         if reset:
             db.execute("DELETE FROM admin")
             db.execute("DELETE FROM tokens")
-        db.execute("INSERT INTO admin VALUES(1,?,?,?,?,0,0)", (salt, digest, seed, step))
+        db.execute("INSERT INTO admin VALUES(1,?,?,?,?,0,0)", (salt, digest, seed, matched_step))
 
 
 def fingerprint(value):
@@ -143,13 +156,25 @@ def main():
     if command == "reset" and input("Replace admin and revoke every session? Type RESET: ") != "RESET":
         return
     password = getpass.getpass("New admin password (12–256 characters): ")
+    if len(password) < 12 or len(password) > 256:
+        raise SystemExit(f"Password must be 12–256 characters (entered {len(password)}). Try again.")
     if password != getpass.getpass("Repeat password: "):
         raise SystemExit("Passwords differ.")
     seed = os.urandom(20)
+    b32 = base64.b32encode(seed).decode()
+    print(f"Server UTC time: {time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime())}")
     print("Add this secret to your authenticator (time-based, SHA1, 6 digits, 30s):")
-    print(base64.b32encode(seed).decode())
-    enroll(password,seed,input("Current 6-digit code: ").strip(),command=="reset")
-    print("Admin enrolled. Sign in with the next code.")
+    print(b32)
+    for attempt in range(1, 4):
+        try:
+            code = input(f"Current 6-digit code (attempt {attempt}/3): ").strip()
+            enroll(password, seed, code, command == "reset")
+            print("Admin enrolled. Sign in with the next code.")
+            return
+        except ValueError as exc:
+            print(f"Error: {exc}")
+            if attempt == 3:
+                raise SystemExit(1)
 
 
 if __name__ == "__main__":
