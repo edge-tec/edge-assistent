@@ -26,8 +26,22 @@ from modules import api_quota
 
 logger = logging.getLogger("modules.ai_failover")
 
+# Persistent HTTP Keep-Alive session (eliminates repeated TCP/TLS handshakes across all AI APIs)
+_HTTP_SESSION = requests.Session()
+
 # Cache resolved model IDs after 404 auto-discovery so we NEVER do extra /models round-trips!
 _RESOLVED_MODELS: dict[str, str] = {}
+
+_COMPACT_BANGLA_SYSTEM = (
+    "You are Edge Assistant — the Boss's fast, sharp Bangladeshi Bangla AI executive partner. "
+    "Address the user respectfully as 'বস' or 'স্যার' (never 'তুমি' or 'ভাই'). "
+    "Reply in crisp, natural spoken Bangladeshi Bangla (2-4 short sentences, NO markdown/bullets/asterisks). "
+    "STRICT RULES: Never evade or change topic; never invent facts, listings, numbers, or owner phone numbers. "
+    "For ToLet24 listings/updates call get_tolet24_live_summary or search_tolet24_listings. "
+    "For Facebook posts/comments/Messenger DMs call read_facebook_page_posts, read_facebook_post_comments, "
+    "read_facebook_messenger_messages, reply_to_facebook_comment, or reply_to_facebook_messenger_dm. "
+    "For connected sites call get_all_connected_sites_and_details."
+)
 
 
 @dataclass(frozen=True)
@@ -75,7 +89,7 @@ def build_openai_tool_schemas(tools: list[Callable[..., Any]]) -> tuple[list[dic
             props[pname] = {"type": _py_type_to_schema(hints.get(pname, str))}
             if param.default is inspect.Parameter.empty:
                 req.append(pname)
-        doc = " ".join((inspect.getdoc(fn) or name).split())[:320]
+        doc = " ".join((inspect.getdoc(fn) or name).split())[:110]
         schemas.append({
             "type": "function",
             "function": {
@@ -179,11 +193,12 @@ class MultiProviderFailoverEngine:
         user_text: str,
         system_instruction: str,
         tools: list[Callable[..., Any]] | None = None,
+        history: list[dict[str, str]] | None = None,
         reason: str = "Gemini rate limit / unavailable",
         preferred_provider_id: str = "",
         notify_switch: bool = True,
     ) -> tuple[str, str] | None:
-        """Try configured providers in order (with tool-calling support) and return (reply_text, provider_label)."""
+        """Try configured providers in order (with fast Keep-Alive HTTP + tool calling) and return (reply_text, provider_label)."""
         providers = configured_failover_providers(self.settings)
         if not providers:
             return None
@@ -191,19 +206,18 @@ class MultiProviderFailoverEngine:
             providers.sort(key=lambda p: 0 if p.id == preferred_provider_id else 1)
 
         tool_schemas, tool_map = build_openai_tool_schemas(tools or [])
-        # Keep top 16 core tools for smaller models so tool schema stays clean and fast
         core_names = {
-            "get_tolet24_live_summary", "search_tolet24_listings", "get_tolet24_site_knowledge", "list_tolet24_areas",
+            "get_tolet24_live_summary", "search_tolet24_listings", "get_tolet24_site_knowledge",
             "get_all_connected_sites_and_details", "get_connected_facebook_page",
             "read_facebook_page_posts", "read_facebook_post_comments", "reply_to_facebook_comment",
-            "read_facebook_messenger_messages", "reply_to_facebook_messenger_dm", "auto_reply_pending_facebook_comments_and_dms",
-            "get_daily_summary", "get_system_status", "search_live_web", "add_reminder", "list_upcoming_reminders",
+            "read_facebook_messenger_messages", "reply_to_facebook_messenger_dm",
+            "get_daily_summary", "search_live_web",
         }
-        selected_schemas = [s for s in tool_schemas if s["function"]["name"] in core_names] or tool_schemas[:16]
+        selected_schemas = [s for s in tool_schemas if s["function"]["name"] in core_names] or tool_schemas[:12]
 
         for spec in providers:
             try:
-                reply = self._call_provider(spec, system_instruction, user_text, selected_schemas, tool_map)
+                reply = self._call_provider(spec, system_instruction, user_text, selected_schemas, tool_map, history=history)
                 if reply:
                     try:
                         api_quota.route_event(self.settings.db_path, "fallback", f"Switched to {spec.label} ({reason})", spec.id)
@@ -226,6 +240,7 @@ class MultiProviderFailoverEngine:
         user_text: str,
         tool_schemas: list[dict[str, Any]],
         tool_map: dict[str, Callable[..., Any]],
+        history: list[dict[str, str]] | None = None,
     ) -> str:
         url = f"{spec.base_url}/chat/completions"
         headers: dict[str, str] = {"Content-Type": "application/json"}
@@ -235,7 +250,8 @@ class MultiProviderFailoverEngine:
             headers["HTTP-Referer"] = self.settings.public_base_url or "https://assistent.edgetec.org"
             headers["X-Title"] = "Edge Assistant Pro"
 
-        sys_text = system_instruction[:1800] if spec.is_inhouse else system_instruction[:6000]
+        # Use compact system prompt to stay well under Groq/OpenRouter free TPM limits & maximize speed
+        sys_text = _COMPACT_BANGLA_SYSTEM
         active_tools = tool_schemas
         if spec.is_inhouse and tool_schemas:
             inhouse_core = {
@@ -245,15 +261,19 @@ class MultiProviderFailoverEngine:
             }
             active_tools = [s for s in tool_schemas if s["function"]["name"] in inhouse_core] or tool_schemas[:8]
 
-        messages: list[dict[str, Any]] = [
-            {"role": "system", "content": sys_text},
-            {"role": "user", "content": user_text},
-        ]
-        timeout = (5, 90) if spec.is_inhouse else (4, 15)
+        messages: list[dict[str, Any]] = [{"role": "system", "content": sys_text}]
+        for turn in (history or [])[-4:]:
+            if turn.get("user"):
+                messages.append({"role": "user", "content": str(turn["user"])[:300]})
+            if turn.get("assistant"):
+                messages.append({"role": "assistant", "content": str(turn["assistant"])[:300]})
+        messages.append({"role": "user", "content": user_text})
+
+        timeout = (5, 90) if spec.is_inhouse else (4, 14)
         cache_k = f"{spec.base_url}|{spec.model}"
         active_model = _RESOLVED_MODELS.get(cache_k, spec.model)
 
-        # Skip heavy tool schemas on trivial 1-3 word greetings for <0.5s instant reply
+        # Skip tool schemas on trivial 1-3 word greetings for <0.5s instant reply
         low_u = user_text.strip().lower()
         is_tiny_greeting = len(low_u) <= 22 and any(
             g in low_u for g in ("হ্যালো", "হাই", "সালাম", "কেমন", "ধন্যবাদ", "hello", "hi", "hey", "thanks", "ok", "ঠিক আছে")
@@ -261,25 +281,26 @@ class MultiProviderFailoverEngine:
         if is_tiny_greeting:
             active_tools = []
 
-        for hop in range(4):
+        for hop in range(3):
+            allow_tools = bool(active_tools) and hop < 2
             body: dict[str, Any] = {
                 "model": active_model,
                 "messages": messages,
                 "temperature": 0.2,
-                "max_tokens": 350 if spec.is_inhouse else 480,
+                "max_tokens": 320 if spec.is_inhouse else 420,
             }
             if spec.is_inhouse:
                 body["keep_alive"] = "30m"
                 body["options"] = {"num_ctx": 4096}
-            if active_tools and hop < 3:
+            if allow_tools:
                 body["tools"] = active_tools
                 body["tool_choice"] = "auto"
 
-            resp = requests.post(url, headers=headers, json=body, timeout=timeout)
+            resp = _HTTP_SESSION.post(url, headers=headers, json=body, timeout=timeout)
             # If model ID returned 404 (deprecated/unavailable on account), auto-discover once and cache!
             if resp.status_code == 404 and hop == 0:
                 try:
-                    mr = requests.get(f"{spec.base_url}/models", headers=headers, timeout=6)
+                    mr = _HTTP_SESSION.get(f"{spec.base_url}/models", headers=headers, timeout=6)
                     if mr.status_code == 200:
                         mids = [str(m.get("id") or "") for m in (mr.json().get("data") or []) if isinstance(m, dict)]
                         preferred = next(
@@ -291,23 +312,23 @@ class MultiProviderFailoverEngine:
                             active_model = preferred
                             _RESOLVED_MODELS[cache_k] = preferred
                             body["model"] = active_model
-                            resp = requests.post(url, headers=headers, json=body, timeout=timeout)
+                            resp = _HTTP_SESSION.post(url, headers=headers, json=body, timeout=timeout)
                 except Exception:
                     pass
-            # If a free model does not support tool calling (HTTP 400), retry once without tools
-            if resp.status_code == 400 and "tools" in body:
+            # If a model rejects tool calling or payload size (400/413), retry cleanly without tools
+            if resp.status_code in (400, 413) and "tools" in body:
                 body.pop("tools", None)
                 body.pop("tool_choice", None)
-                resp = requests.post(url, headers=headers, json=body, timeout=timeout)
+                resp = _HTTP_SESSION.post(url, headers=headers, json=body, timeout=timeout)
             resp.raise_for_status()
             data = resp.json()
             choice = (data.get("choices") or [{}])[0]
             msg = choice.get("message") or {}
             tool_calls = msg.get("tool_calls") or []
 
-            if tool_calls and tool_map:
+            if tool_calls and tool_map and hop < 2:
                 messages.append(msg)
-                for tc in tool_calls[:4]:
+                for tc in tool_calls[:3]:
                     fn_info = tc.get("function") or {}
                     fname = str(fn_info.get("name") or "")
                     raw_args = fn_info.get("arguments") or "{}"
@@ -320,15 +341,17 @@ class MultiProviderFailoverEngine:
                         try:
                             res = fn(**args)
                         except Exception as exc:
-                            res = {"error": str(exc)[:180]}
+                            res = {"error": str(exc)[:160]}
                     else:
                         res = {"error": f"Unknown tool {fname}"}
                     messages.append({
                         "role": "tool",
                         "tool_call_id": tc.get("id") or f"call_{hop}_{fname}",
                         "name": fname,
-                        "content": json.dumps(res, ensure_ascii=False, default=str)[:8000],
+                        "content": json.dumps(res, ensure_ascii=False, default=str)[:2600],
                     })
+                if hop == 1:
+                    messages.append({"role": "user", "content": "উপরের তথ্য থেকে এখন সরাসরি বাংলায় সংক্ষিপ্ত ও সঠিক উত্তর দিন।"})
                 continue
 
             content = str(msg.get("content") or "").strip()

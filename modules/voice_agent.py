@@ -727,6 +727,7 @@ class BanglaVoiceAgent:
                         user_text=user_msg,
                         system_instruction=self.system_prompt(),
                         tools=tools_for_turn,
+                        history=recent,
                         preferred_provider_id=primary_mode,
                         notify_switch=False,
                     )
@@ -821,6 +822,7 @@ class BanglaVoiceAgent:
                     user_text=fallback_msg,
                     system_instruction=self.system_prompt(),
                     tools=tools_for_turn,
+                    history=recent,
                     reason=failover_reason,
                     notify_switch=True,
                 )
