@@ -26,6 +26,9 @@ from modules import api_quota
 
 logger = logging.getLogger("modules.ai_failover")
 
+# Cache resolved model IDs after 404 auto-discovery so we NEVER do extra /models round-trips!
+_RESOLVED_MODELS: dict[str, str] = {}
+
 
 @dataclass(frozen=True)
 class ProviderSpec:
@@ -246,15 +249,24 @@ class MultiProviderFailoverEngine:
             {"role": "system", "content": sys_text},
             {"role": "user", "content": user_text},
         ]
-        timeout = (5, 90) if spec.is_inhouse else (5, 22)
-        active_model = spec.model
+        timeout = (5, 90) if spec.is_inhouse else (4, 15)
+        cache_k = f"{spec.base_url}|{spec.model}"
+        active_model = _RESOLVED_MODELS.get(cache_k, spec.model)
+
+        # Skip heavy tool schemas on trivial 1-3 word greetings for <0.5s instant reply
+        low_u = user_text.strip().lower()
+        is_tiny_greeting = len(low_u) <= 22 and any(
+            g in low_u for g in ("হ্যালো", "হাই", "সালাম", "কেমন", "ধন্যবাদ", "hello", "hi", "hey", "thanks", "ok", "ঠিক আছে")
+        )
+        if is_tiny_greeting:
+            active_tools = []
 
         for hop in range(4):
             body: dict[str, Any] = {
                 "model": active_model,
                 "messages": messages,
                 "temperature": 0.2,
-                "max_tokens": 350 if spec.is_inhouse else 700,
+                "max_tokens": 350 if spec.is_inhouse else 480,
             }
             if spec.is_inhouse:
                 body["keep_alive"] = "30m"
@@ -264,19 +276,20 @@ class MultiProviderFailoverEngine:
                 body["tool_choice"] = "auto"
 
             resp = requests.post(url, headers=headers, json=body, timeout=timeout)
-            # If model ID returned 404 (deprecated/unavailable on account), auto-discover a live chat model from /models
+            # If model ID returned 404 (deprecated/unavailable on account), auto-discover once and cache!
             if resp.status_code == 404 and hop == 0:
                 try:
-                    mr = requests.get(f"{spec.base_url}/models", headers=headers, timeout=8)
+                    mr = requests.get(f"{spec.base_url}/models", headers=headers, timeout=6)
                     if mr.status_code == 200:
                         mids = [str(m.get("id") or "") for m in (mr.json().get("data") or []) if isinstance(m, dict)]
                         preferred = next(
-                            (m for m in mids if any(k in m.lower() for k in ("llama-3.3", "llama-3.1", "qwen", "gemma", "gpt-oss", "mixtral"))
+                            (m for m in mids if any(k in m.lower() for k in ("llama-3.1-8b-instant", "llama-3.3", "llama-3.1", "qwen", "gemma", "gpt-oss"))
                              and not any(bad in m.lower() for bad in ("whisper", "guard", "tts", "embed", "vision"))),
                             next((m for m in mids if m and not any(bad in m.lower() for bad in ("whisper", "guard", "tts", "embed"))), ""),
                         )
                         if preferred and preferred != active_model:
                             active_model = preferred
+                            _RESOLVED_MODELS[cache_k] = preferred
                             body["model"] = active_model
                             resp = requests.post(url, headers=headers, json=body, timeout=timeout)
                 except Exception:

@@ -732,7 +732,11 @@ class BanglaVoiceAgent:
                     )
                     if res:
                         provider = primary_mode
-                        yield _strip_markdown_for_speech(res[0])
+                        cleaned_full = _strip_markdown_for_speech(res[0])
+                        for part_s in re.split(r"(?<=[।?!\n])\s+", cleaned_full):
+                            part_s = part_s.strip()
+                            if part_s:
+                                yield part_s
                         return
             transient_failures = 0
             quota_failures = 0
@@ -822,7 +826,11 @@ class BanglaVoiceAgent:
                 )
                 if multi_res:
                     provider = "fallback"
-                    yield _strip_markdown_for_speech(multi_res[0])
+                    cleaned_full = _strip_markdown_for_speech(multi_res[0])
+                    for part_s in re.split(r"(?<=[।?!\n])\s+", cleaned_full):
+                        part_s = part_s.strip()
+                        if part_s:
+                            yield part_s
                     return
             backup = alternate(self.settings,text=transcript or "",audio=audio_bytes,mime=mime_type)
             if backup:
