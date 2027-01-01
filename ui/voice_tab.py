@@ -1689,6 +1689,8 @@ let audioQueue = [];
 let isPlayingQueue = false;
 let streamFinished = true;
 let activeAbort = null;
+let lastActivityMs = Date.now();
+let liveWatchdogTimer = null;
 
 // --- 60fps Audio-Reactive Gemini Live Waveform & Orb Pulse ---
 let wavePhase = 0;
@@ -1876,42 +1878,66 @@ async function drainAudioQueue() {
   if (isPlayingQueue) return;
   const epoch = playbackEpoch;
   isPlayingQueue = true;
+  lastActivityMs = Date.now();
   interruptBtn.style.display = "inline-block";
   setState("speaking", "🔊 Edge Assistant বাংলায় উত্তর দিচ্ছে... (কথা বলে বা Space চেপে থামাতে পারেন)");
   startBargeInMonitor();
 
-  while (epoch === playbackEpoch && audioQueue.length > 0) {
-    prepareNextAudio();
-    const item = audioQueue.shift();
-    prepareNextAudio();
-    try {
-      const audioBuffer = await item.decoded;
-      if (epoch !== playbackEpoch) return;
-      if (!audioBuffer) continue;
-      await new Promise((resolve) => {
-        const src = audioCtx.createBufferSource();
-        src.buffer = audioBuffer;
-        src.connect(outAnalyser || audioCtx.destination);
-        currentBufferSource = src;
-        src.onended = () => {
-          if (currentBufferSource === src) currentBufferSource = null;
-          resolve();
-        };
-        src.start(0);
-      });
-    } catch (err) {
-      // Skip corrupted chunk and continue seamlessly
+  try {
+    while (epoch === playbackEpoch && audioQueue.length > 0) {
+      prepareNextAudio();
+      const item = audioQueue.shift();
+      prepareNextAudio();
+      try {
+        await ensureAudioContextUnlocked().catch(() => {});
+        const audioBuffer = await Promise.race([
+          item.decoded,
+          new Promise((r) => setTimeout(() => r(null), 6000)),
+        ]);
+        if (epoch !== playbackEpoch) return;
+        if (!audioBuffer) continue;
+        lastActivityMs = Date.now();
+        await new Promise((resolve) => {
+          let settled = false;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(safetyTimer);
+            if (currentBufferSource === src) currentBufferSource = null;
+            lastActivityMs = Date.now();
+            resolve();
+          };
+          const src = audioCtx.createBufferSource();
+          src.buffer = audioBuffer;
+          src.connect(outAnalyser || audioCtx.destination);
+          currentBufferSource = src;
+          src.onended = finish;
+          const maxWaitMs = Math.max(3000, Math.ceil((audioBuffer.duration || 4) * 1000) + 2500);
+          const safetyTimer = setTimeout(() => {
+            try { src.stop(); } catch (e) {}
+            finish();
+          }, maxWaitMs);
+          try {
+            src.start(0);
+          } catch (e) {
+            finish();
+          }
+        });
+      } catch (err) {
+        // Skip corrupted chunk and continue seamlessly
+      }
     }
-  }
-
-  if (epoch !== playbackEpoch) return;
-  isPlayingQueue = false;
-  clearInterval(bargeTimer);
-  interruptBtn.style.display = "none";
-  if (streamFinished) {
-    isBusy = false;
-    if (liveMode) beginListeningTurn();
-    else setState("", "উত্তর শেষ — আবার কথা বলতে লাইভ বাটনে ক্লিক করো");
+  } finally {
+    if (epoch === playbackEpoch) {
+      isPlayingQueue = false;
+      clearInterval(bargeTimer);
+      interruptBtn.style.display = "none";
+      if (streamFinished) {
+        isBusy = false;
+        if (liveMode) beginListeningTurn();
+        else setState("", "উত্তর শেষ — আবার কথা বলতে লাইভ বাটনে ক্লিক করো");
+      }
+    }
   }
 }
 
@@ -1922,57 +1948,80 @@ async function consumeNdjsonStream(response, botBubbleEl, epoch) {
   let leftover = "";
   let firstChunkLogged = false;
   let assembledText = "";
+  const STREAM_IDLE_MS = 25000;
 
-  while (true) {
-    const { value, done } = await reader.read();
-    if (epoch !== playbackEpoch) return;
-    if (done) break;
-    leftover += decoder.decode(value, { stream: true });
-    const lines = leftover.split("\\n");
-    leftover = lines.pop();
+  try {
+    while (true) {
+      let readTimer = null;
+      const readRes = await Promise.race([
+        reader.read(),
+        new Promise((_, reject) => {
+          readTimer = setTimeout(() => reject(new Error("STREAM_TIMEOUT")), STREAM_IDLE_MS);
+        }),
+      ]).finally(() => clearTimeout(readTimer));
+      if (epoch !== playbackEpoch) return;
+      const { value, done } = readRes;
+      if (done) break;
+      lastActivityMs = Date.now();
+      leftover += decoder.decode(value, { stream: true });
+      const lines = leftover.split("\\n");
+      leftover = lines.pop();
 
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      let ev = null;
-      try { ev = JSON.parse(trimmed); } catch (e) { continue; }
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        let ev = null;
+        try { ev = JSON.parse(trimmed); } catch (e) { continue; }
 
-      if (ev.type === "text") {
-        textEvents = true;
-        assembledText += (assembledText ? " " : "") + ev.text;
-        botBubbleEl.textContent = (ev.provider === "fallback" ? "বিকল্প AI · " : "✦ Edge Assistant · ") + assembledText;
-      } else if (ev.type === "chunk") {
-        if (!firstChunkLogged && ev.audio_base64 && ev.elapsed_ms) {
-          firstChunkLogged = true;
-          latencyBadge.textContent = "⚡ " + (ev.elapsed_ms / 1000).toFixed(1) + "s First Voice";
-        }
-        if (!textEvents) {
-          assembledText += (assembledText ? " " : "") + (ev.text || "");
-          botBubbleEl.textContent = "✦ Edge Assistant · " + assembledText;
-        }
-        if (ev.audio_base64) {
-          enqueueAudioBase64(ev.audio_base64);
-        }
-      } else if (ev.type === "done") {
-        refreshApprovals();
-        if (ev.actions && ev.actions.length) {
-          const pills = ev.actions.map(a => `<span class="pill">✦ ${escapeText(a)}</span>`).join("") + "<br/>";
-          botBubbleEl.innerHTML = pills + "<strong>✦ Edge Assistant:</strong> " + (ev.full_reply || assembledText).replace(/</g, "&lt;");
-          const joined = ev.actions.join(" ");
-          if (joined.includes("remember_fact")) refreshMemoryList();
-          if (joined.includes("reminder")) refreshRemindersList();
-          if (joined.includes("facebook") || joined.includes("proposal") || joined.includes("telegram")) { refreshExecList(); refreshDraftsFolder(); }
+        if (ev.type === "text") {
+          textEvents = true;
+          assembledText += (assembledText ? " " : "") + ev.text;
+          botBubbleEl.textContent = (ev.provider === "fallback" ? "বিকল্প AI · " : "✦ Edge Assistant · ") + assembledText;
+        } else if (ev.type === "chunk") {
+          if (!firstChunkLogged && ev.audio_base64 && ev.elapsed_ms) {
+            firstChunkLogged = true;
+            latencyBadge.textContent = "⚡ " + (ev.elapsed_ms / 1000).toFixed(1) + "s First Voice";
+          }
+          if (!textEvents) {
+            assembledText += (assembledText ? " " : "") + (ev.text || "");
+            botBubbleEl.textContent = "✦ Edge Assistant · " + assembledText;
+          }
+          if (ev.audio_base64) {
+            enqueueAudioBase64(ev.audio_base64);
+          }
+        } else if (ev.type === "done") {
+          refreshApprovals();
+          if (ev.actions && ev.actions.length) {
+            const pills = ev.actions.map(a => `<span class="pill">✦ ${escapeText(a)}</span>`).join("") + "<br/>";
+            botBubbleEl.innerHTML = pills + "<strong>✦ Edge Assistant:</strong> " + (ev.full_reply || assembledText).replace(/</g, "&lt;");
+            const joined = ev.actions.join(" ");
+            if (joined.includes("remember_fact")) refreshMemoryList();
+            if (joined.includes("reminder")) refreshRemindersList();
+            if (joined.includes("facebook") || joined.includes("proposal") || joined.includes("telegram")) { refreshExecList(); refreshDraftsFolder(); }
+          }
         }
       }
     }
-  }
-
-  streamFinished = true;
-  if (!isPlayingQueue) interruptBtn.style.display = "none";
-  if (!isPlayingQueue && audioQueue.length === 0) {
-    isBusy = false;
-    if (liveMode) beginListeningTurn();
-    else setState("", "উত্তর শেষ — আবার কথা বলতে ক্লিক করো");
+  } catch (err) {
+    if (err && err.message === "STREAM_TIMEOUT") {
+      try { await reader.cancel(); } catch (e) {}
+      if (!assembledText) {
+        botBubbleEl.textContent = "✦ Edge Assistant: উত্তর আসতে দেরি হওয়ায় আবার শোনার জন্য প্রস্তুত হয়েছি।";
+      }
+    } else {
+      throw err;
+    }
+  } finally {
+    if (epoch === playbackEpoch) {
+      streamFinished = true;
+      lastActivityMs = Date.now();
+      if (!isPlayingQueue) interruptBtn.style.display = "none";
+      if (!isPlayingQueue && audioQueue.length === 0) {
+        isBusy = false;
+        if (liveMode) beginListeningTurn();
+        else setState("", "উত্তর শেষ — আবার কথা বলতে ক্লিক করো");
+      }
+    }
   }
 }
 
@@ -2044,6 +2093,22 @@ async function startLiveMode() {
     }, 1000);
     startBtn.style.display = "none";
     stopBtn.style.display = "inline-block";
+    lastActivityMs = Date.now();
+    clearInterval(liveWatchdogTimer);
+    liveWatchdogTimer = setInterval(() => {
+      if (!liveMode || disconnected) return;
+      const idleMs = Date.now() - lastActivityMs;
+      if (isBusy && !isPlayingQueue && idleMs > 30000) {
+        // Self-heal: stream or network stalled >30s with zero activity
+        stopPlayback();
+        isBusy = false;
+        lastActivityMs = Date.now();
+        beginListeningTurn();
+      } else if (!isBusy && !isPlayingQueue && (!mediaRecorder || mediaRecorder.state !== "recording")) {
+        // Self-heal: mic stopped unexpectedly while idle in liveMode
+        beginListeningTurn();
+      }
+    }, 4000);
     beginListeningTurn();
   } catch (err) {
     if (ticket !== micEpoch) return;
@@ -2060,6 +2125,8 @@ function stopLiveMode() {
   clearInterval(vadTimer);
   clearInterval(bargeTimer);
   clearInterval(liveClockTimer);
+  clearInterval(liveWatchdogTimer);
+  liveWatchdogTimer = null;
   liveTimerEl.style.display = "none";
   if (mediaRecorder && mediaRecorder.state === "recording") {
     try { mediaRecorder.stop(); } catch (e) {}
@@ -2094,6 +2161,13 @@ function beginListeningTurn() {
   mediaRecorder.ondataavailable = (e) => {
     if (e.data && e.data.size > 0) audioChunks.push(e.data);
   };
+  mediaRecorder.onerror = () => {
+    clearInterval(vadTimer);
+    sendNowBtn.style.display = "none";
+    if (liveMode && !isBusy && !disconnected) {
+      setTimeout(beginListeningTurn, 400);
+    }
+  };
   mediaRecorder.onstop = () => {
     sendNowBtn.style.display = "none";
     if (!liveMode || disconnected || isBusy) return;
@@ -2106,6 +2180,7 @@ function beginListeningTurn() {
   };
 
   mediaRecorder.start(250);
+  lastActivityMs = Date.now();
   setState("listening", "🎙️ শুনছি... এখন বাংলায় বা বাংলিশে কথা বলো");
 
   const buf = new Uint8Array(analyser.fftSize);
@@ -2121,9 +2196,10 @@ function beginListeningTurn() {
     const rms = Math.sqrt(sum / buf.length);
 
     const now = Date.now();
-    if (now-turnStart > 60000) {
+    // Auto-send after 15s of continuous speech (prevents noisy-room infinite recording), or recycle silent buffer after 45s
+    if ((speechDetected && (now - speechStartMs) > 15000) || (now - turnStart) > 45000) {
       clearInterval(vadTimer);
-      if (mediaRecorder.state==="recording") mediaRecorder.stop();
+      if (mediaRecorder && mediaRecorder.state === "recording") mediaRecorder.stop();
       return;
     }
     const gate = Math.max(0.009, Math.min(0.055, noiseFloor * 2.6));
@@ -2169,14 +2245,24 @@ async function uploadAudioBlob(blob, mimeType) {
   feedEl.prepend(botEl);
 
   const epoch = playbackEpoch;
+  lastActivityMs = Date.now();
   interruptBtn.style.display = "inline-block";
+  let fetchTimeout = null;
+  let timedOut = false;
   try {
     activeAbort = new AbortController();
     const signal = activeAbort.signal;
+    fetchTimeout = setTimeout(() => {
+      timedOut = true;
+      try { activeAbort.abort(); } catch (e) {}
+    }, 30000);
     const sendClip = () => edgeFetch(API_BASE + "/voice/chat_audio_stream", {
       method: "POST", body: formData, signal
     });
     let resp = await sendClip();
+    clearTimeout(fetchTimeout);
+    fetchTimeout = null;
+    lastActivityMs = Date.now();
     if (resp.status === 428) {
       if (epoch !== playbackEpoch) return;
       setState("", "মালিকের অনুমতি প্রয়োজন");
@@ -2215,7 +2301,17 @@ async function uploadAudioBlob(blob, mimeType) {
     }
     await consumeNdjsonStream(resp, botEl, epoch);
   } catch (err) {
-    if (epoch !== playbackEpoch || err.name === "AbortError") return;
+    clearTimeout(fetchTimeout);
+    if (epoch !== playbackEpoch) return;
+    if (err.name === "AbortError") {
+      if (!timedOut) return;
+      isBusy = false;
+      streamFinished = true;
+      botEl.textContent = "✦ Edge Assistant: উত্তর আসতে দেরি হয়েছিল—আবার বলুন, আমি শুনছি।";
+      if (liveMode) setTimeout(beginListeningTurn, 500);
+      else setState("", "আবার চেষ্টা করো");
+      return;
+    }
     if (err instanceof TypeError) { botEl.textContent = "সংযোগ বিচ্ছিন্ন হয়েছে।"; loseConnection(); return; }
     isBusy = false;
     streamFinished = true;

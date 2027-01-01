@@ -722,6 +722,10 @@ class BanglaVoiceAgent:
                     user_msg = transcribe_with_groq_whisper(self.settings, audio_bytes, mime_type)
                     if user_msg:
                         question = user_msg
+                    else:
+                        provider = primary_mode
+                        yield "বস, কথাটা একটু অস্পষ্ট ছিল, আরেকবার বলুন।"
+                        return
                 if user_msg:
                     res = MultiProviderFailoverEngine(self.settings).run_chat_with_tools(
                         user_text=user_msg,
@@ -852,8 +856,14 @@ class BanglaVoiceAgent:
 
         engine = None
         if speak:
-            engine = (GeminiStudioTTS(self.settings.gemini_api_key,db_path=self.settings.db_path) if voice_override.startswith("gemini:")
-                      else EdgeBanglaTTS(voice=voice_override,rate=rate))
+            primary_mode = getattr(self.settings, "ai_primary_provider", "gemini") or "gemini"
+            use_gemini_tts = voice_override.startswith("gemini:") and primary_mode == "gemini"
+            fallback_edge_voice = "bn-BD-NabanitaNeural" if voice_override.startswith("gemini:") else voice_override
+            engine = (
+                GeminiStudioTTS(self.settings.gemini_api_key, db_path=self.settings.db_path)
+                if use_gemini_tts
+                else EdgeBanglaTTS(voice=fallback_edge_voice, rate=rate)
+            )
         started_reply = []
         pool = concurrent.futures.ThreadPoolExecutor(max_workers=3)
         pending = []
@@ -869,12 +879,12 @@ class BanglaVoiceAgent:
                 if (index == 0 and not local) or len(pending)>=2 or pending[0][2].done():
                     i0, s0, fut = pending.pop(0)
                     try:
-                        yield fut.result(timeout=12.0)
+                        yield fut.result(timeout=9.0)
                     except Exception:
                         yield {"type":"chunk","index":i0,"text":s0,"audio_base64":"","elapsed_ms":int((time.perf_counter()-t0)*1000)}
             for i0, s0, fut in pending:
                 try:
-                    yield fut.result(timeout=12.0)
+                    yield fut.result(timeout=9.0)
                 except Exception:
                     yield {"type":"chunk","index":i0,"text":s0,"audio_base64":"","elapsed_ms":int((time.perf_counter()-t0)*1000)}
         finally:
@@ -902,7 +912,15 @@ class BanglaVoiceAgent:
             audio_b64 = base64.b64encode(out_path.read_bytes()).decode("utf-8")
             out_path.unlink(missing_ok=True)
         except Exception as exc:
-            logger.warning("Chunk TTS failed: %s", exc)
+            logger.warning("Chunk TTS failed (%s), retrying with EdgeBanglaTTS fallback", exc)
+            try:
+                fb_voice = "bn-BD-PradeepNeural" if "Nabanita" in (voice_override or "") else "bn-BD-NabanitaNeural"
+                fb_stem = self.cache_dir / f"stream_fb_{uuid.uuid4().hex[:10]}"
+                out_path = EdgeBanglaTTS(voice=fb_voice, rate=rate).synthesize(sentence, fb_stem, voice_override=fb_voice, rate=rate)
+                audio_b64 = base64.b64encode(out_path.read_bytes()).decode("utf-8")
+                out_path.unlink(missing_ok=True)
+            except Exception as exc2:
+                logger.warning("Fallback EdgeBanglaTTS also failed: %s", exc2)
 
         return {
             "type": "chunk",

@@ -155,23 +155,39 @@ async def voice_chat_stream(req: TextVoiceRequest) -> StreamingResponse:
     def _gen():
         full_reply = ""
         actions = []
-        for event in agent.stream_turn(
-            transcript=user_text,
-            speak=req.speak,
-            history=history,
-            voice_override=req.voice,
-            rate=req.rate,
-        ):
-            if event.get("type") == "done":
-                actions=event.get("actions",[])
-                full_reply = event.get("full_reply", "") if event.get("provider") not in ("interrupted","unavailable") else ""
-            yield (json.dumps(event, ensure_ascii=False) + "\n").encode("utf-8")
+        sent_done = False
+        try:
+            for event in agent.stream_turn(
+                transcript=user_text,
+                speak=req.speak,
+                history=history,
+                voice_override=req.voice,
+                rate=req.rate,
+            ):
+                if event.get("type") == "done":
+                    sent_done = True
+                    actions = event.get("actions", [])
+                    full_reply = event.get("full_reply", "") if event.get("provider") not in ("interrupted", "unavailable") else ""
+                yield (json.dumps(event, ensure_ascii=False) + "\n").encode("utf-8")
+        except Exception as exc:
+            logger.exception("Voice text stream failed: %s", exc)
+            err_msg = "বস, একটু সংযোগে সমস্যা হয়েছিল—আবার বলুন, আমি শুনছি।"
+            yield (json.dumps({"type": "text", "text": err_msg, "provider": "unavailable"}, ensure_ascii=False) + "\n").encode("utf-8")
+            yield (json.dumps({"type": "done", "full_reply": err_msg, "provider": "unavailable", "transcript": user_text, "actions": []}, ensure_ascii=False) + "\n").encode("utf-8")
+            sent_done = True
+        finally:
+            if not sent_done:
+                yield (json.dumps({"type": "done", "full_reply": full_reply, "provider": "unavailable", "transcript": user_text, "actions": actions}, ensure_ascii=False) + "\n").encode("utf-8")
 
         if full_reply:
-            history.append(history_item(user_text,full_reply,actions))
+            history.append(history_item(user_text, full_reply, actions))
             _SESSION_HISTORY[req.session_id] = history[-10:]
 
-    return StreamingResponse(_gen(), media_type="application/x-ndjson")
+    return StreamingResponse(
+        _gen(),
+        media_type="application/x-ndjson",
+        headers={"X-Accel-Buffering": "no", "Cache-Control": "no-cache"},
+    )
 
 
 async def _check_speaker(audio, pin, proof=None):
@@ -213,24 +229,40 @@ async def voice_chat_audio_stream(
         full_reply = ""
         actions = []
         question = "(ভয়েস মেসেজ)"
-        for event in agent.stream_turn(
-            audio_bytes=audio_bytes,
-            mime_type=mime_type,
-            history=history,
-            voice_override=voice,
-            rate=rate,
-        ):
-            if event.get("type") == "done":
-                question = event.get("transcript") or "(ভয়েস মেসেজ)"
-                actions=event.get("actions",[])
-                full_reply = event.get("full_reply", "") if event.get("provider") not in ("interrupted","unavailable") else ""
-            yield (json.dumps(event, ensure_ascii=False) + "\n").encode("utf-8")
+        sent_done = False
+        try:
+            for event in agent.stream_turn(
+                audio_bytes=audio_bytes,
+                mime_type=mime_type,
+                history=history,
+                voice_override=voice,
+                rate=rate,
+            ):
+                if event.get("type") == "done":
+                    sent_done = True
+                    question = event.get("transcript") or "(ভয়েস মেসেজ)"
+                    actions = event.get("actions", [])
+                    full_reply = event.get("full_reply", "") if event.get("provider") not in ("interrupted", "unavailable") else ""
+                yield (json.dumps(event, ensure_ascii=False) + "\n").encode("utf-8")
+        except Exception as exc:
+            logger.exception("Voice audio stream failed: %s", exc)
+            err_msg = "বস, একটু সংযোগে সমস্যা হয়েছিল—আবার বলুন, আমি শুনছি।"
+            yield (json.dumps({"type": "text", "text": err_msg, "provider": "unavailable"}, ensure_ascii=False) + "\n").encode("utf-8")
+            yield (json.dumps({"type": "done", "full_reply": err_msg, "provider": "unavailable", "transcript": question, "actions": []}, ensure_ascii=False) + "\n").encode("utf-8")
+            sent_done = True
+        finally:
+            if not sent_done:
+                yield (json.dumps({"type": "done", "full_reply": full_reply, "provider": "unavailable", "transcript": question, "actions": actions}, ensure_ascii=False) + "\n").encode("utf-8")
 
         if full_reply:
-            history.append(history_item(question,full_reply,actions))
+            history.append(history_item(question, full_reply, actions))
             _SESSION_HISTORY[session_id] = history[-10:]
 
-    return StreamingResponse(_gen(), media_type="application/x-ndjson")
+    return StreamingResponse(
+        _gen(),
+        media_type="application/x-ndjson",
+        headers={"X-Accel-Buffering": "no", "Cache-Control": "no-cache"},
+    )
 
 
 @app.post("/voice/chat_text")
