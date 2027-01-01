@@ -117,6 +117,7 @@ class MultiPlatformEngine:
         caption: str,
         public_video_url: str = "",
         share_to_feed: bool = True,
+        delete_local: bool = True,
     ) -> dict[str, Any]:
         """
         Publish a 9:16 MP4 video as an Instagram Reel via Meta Graph API v21.0.
@@ -197,9 +198,10 @@ class MultiPlatformEngine:
 
             media_id = str(pub_data.get("id", ""))
             self._record_post("instagram_reels", vp.name, caption, media_id, "published")
-            cleanup_published_video(vp)
+            if delete_local:
+                cleanup_published_video(vp)
             logger.info("Published Instagram Reel: %s", media_id)
-            return {"status": "published", "media_id": media_id, "video_url": video_url, "deleted_local": True}
+            return {"status": "published", "media_id": media_id, "video_url": video_url, "deleted_local": delete_local}
         except Exception as exc:
             logger.exception("Instagram Reels publish failed: %s", exc)
             return {"status": "error", "message": str(exc)}
@@ -318,6 +320,76 @@ class MultiPlatformEngine:
             return {"status": "sent", "response": data}
         except Exception as exc:
             logger.exception("WhatsApp send failed: %s", exc)
+            return {"status": "error", "message": str(exc)}
+
+    def send_whatsapp_video(
+        self,
+        to_phone: str,
+        video_path: str | Path,
+        caption: str = "",
+        public_video_url: str = "",
+    ) -> dict[str, Any]:
+        """Deliver a rendered MP4 video to WhatsApp via Cloud API media upload (<=16MB) or link fallback."""
+        if self.settings.dry_run:
+            return {"status": "dry_run", "message": "DRY_RUN enabled. Nothing was sent."}
+        phone_id = self.settings.whatsapp_phone_number_id
+        token = self.settings.whatsapp_access_token or self.settings.fb_page_access_token
+        clean_phone = "".join(ch for ch in str(to_phone or "") if ch.isdigit())
+        if not phone_id or not token or not clean_phone:
+            return {
+                "status": "missing_credentials",
+                "message": "WHATSAPP_PHONE_NUMBER_ID, WHATSAPP_ACCESS_TOKEN এবং প্রাপকের নম্বর (WHATSAPP_BROADCAST_TO) সেট করা নেই।",
+            }
+
+        vp = Path(video_path)
+        headers = {"Authorization": f"Bearer {token}"}
+        try:
+            # Direct video upload for files <= 16MB (WhatsApp Cloud API limit)
+            if vp.is_file() and vp.stat().st_size <= 16 * 1024 * 1024:
+                with vp.open("rb") as fh:
+                    up_resp = requests.post(
+                        f"{META_GRAPH}/{phone_id}/media",
+                        headers=headers,
+                        data={"messaging_product": "whatsapp", "type": "video/mp4"},
+                        files={"file": (vp.name, fh, "video/mp4")},
+                        timeout=90,
+                    )
+                up_data = up_resp.json()
+                media_id = str(up_data.get("id") or "")
+                if up_resp.ok and media_id:
+                    msg_resp = requests.post(
+                        f"{META_GRAPH}/{phone_id}/messages",
+                        headers={**headers, "Content-Type": "application/json"},
+                        json={
+                            "messaging_product": "whatsapp",
+                            "to": clean_phone,
+                            "type": "video",
+                            "video": {"id": media_id, "caption": caption[:1024]},
+                        },
+                        timeout=30,
+                    )
+                    msg_data = msg_resp.json()
+                    if msg_resp.ok and "error" not in msg_data:
+                        self._record_post("whatsapp", vp.name, caption, media_id, "published")
+                        return {"status": "sent", "media_id": media_id, "mode": "video_upload"}
+
+            # Fallback: send caption + public link (if PUBLIC_BASE_URL is configured)
+            link_url = public_video_url.strip()
+            if not link_url and self.settings.public_base_url and vp.is_file():
+                try:
+                    relative = output_video(self.settings.output_dir, vp)
+                    from modules.access import media_grant
+                    grant = media_grant(relative.as_posix())
+                    link_url = f"{self.settings.public_base_url}/media/output/{quote(relative.as_posix())}?grant={grant}"
+                except Exception:
+                    link_url = ""
+            body = f"{caption[:900]}\n\n🎬 ভিডিও লিংক: {link_url}" if link_url else f"{caption[:950]}\n\n(ফাইল: {vp.name})"
+            res = self.send_whatsapp_message(clean_phone, body)
+            if res.get("status") == "sent":
+                self._record_post("whatsapp", vp.name, caption, "link_message", "published")
+            return res
+        except Exception as exc:
+            logger.exception("WhatsApp video delivery failed: %s", exc)
             return {"status": "error", "message": str(exc)}
 
     def handle_incoming_whatsapp_message(

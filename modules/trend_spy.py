@@ -254,8 +254,8 @@ class TrendSpyEngine:
         return items
 
     def _analyze_outliers_with_gemini(self, candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Ask Gemini why each outlier went viral and craft a stronger Bangla counter-topic + 3s hook."""
-        if not candidates or not self.settings.gemini_api_key:
+        """Analyze viral outliers with Gemini or automatic Multi-Provider AI failover (Groq/Grok/Ollama)."""
+        if not candidates:
             return candidates
 
         lines = [
@@ -273,22 +273,50 @@ class TrendSpyEngine:
             "- bangla_counter_topic (a BETTER, sharper Bangladeshi Bangla video topic to beat this competitor)\n"
             "- bangla_hook (an irresistible 3-second opening Bangla hook sentence)"
         )
+        primary_mode = getattr(self.settings, "ai_primary_provider", "gemini") or "gemini"
+        if primary_mode == "gemini" and self.settings.gemini_api_key:
+            try:
+                brain = GeminiBrain(api_key=self.settings.gemini_api_key, model=self.settings.gemini_model, db_path=self.settings.db_path)
+                parsed = brain.generate_structured(
+                    prompt=prompt,
+                    schema=OutlierAnalysisResponse,
+                    temperature=0.6,
+                )
+                by_idx = {int(x.index): x for x in parsed.items}
+                for i, c in enumerate(candidates):
+                    info = by_idx.get(i + 1)
+                    if info:
+                        c["why_viral"] = info.why_viral.strip()
+                        c["bangla_counter_topic"] = info.bangla_counter_topic.strip()
+                        c["bangla_hook"] = info.bangla_hook.strip()
+                return candidates
+            except Exception as exc:
+                logger.warning("Gemini outlier analysis failed, switching to Multi-Provider AI failover: %s", exc)
+
+        # Multi-Provider AI failover (Groq / Grok / Cerebras / OpenRouter / In-House Ollama)
         try:
-            brain = GeminiBrain(api_key=self.settings.gemini_api_key, model=self.settings.gemini_model, db_path=self.settings.db_path)
-            parsed = brain.generate_structured(
-                prompt=prompt,
-                schema=OutlierAnalysisResponse,
-                temperature=0.6,
+            import json as _json
+            from modules.ai_failover import MultiProviderFailoverEngine
+            res = MultiProviderFailoverEngine(self.settings).run_chat_with_tools(
+                user_text=prompt + "\n\nReturn ONLY strict valid JSON.",
+                system_instruction="You are a viral Bangladeshi video strategist. Output ONLY valid JSON.",
+                tools=[],
+                history=[],
+                preferred_provider_id=primary_mode if primary_mode != "gemini" else "",
+                notify_switch=False,
             )
-            by_idx = {int(x.index): x for x in parsed.items}
-            for i, c in enumerate(candidates):
-                info = by_idx.get(i + 1)
-                if info:
-                    c["why_viral"] = info.why_viral.strip()
-                    c["bangla_counter_topic"] = info.bangla_counter_topic.strip()
-                    c["bangla_hook"] = info.bangla_hook.strip()
+            if res and res[0]:
+                m = re.search(r"\{.*\}", res[0], re.S)
+                if m:
+                    data = _json.loads(m.group(0))
+                    for item in (data.get("items") or []):
+                        idx = int(item.get("index", 0)) - 1
+                        if 0 <= idx < len(candidates):
+                            candidates[idx]["why_viral"] = str(item.get("why_viral") or "").strip()
+                            candidates[idx]["bangla_counter_topic"] = str(item.get("bangla_counter_topic") or "").strip()
+                            candidates[idx]["bangla_hook"] = str(item.get("bangla_hook") or "").strip()
         except Exception as exc:
-            logger.warning("Gemini outlier analysis skipped: %s", exc)
+            logger.warning("Multi-provider outlier analysis skipped: %s", exc)
         return candidates
 
     def scan_all_competitors(self, max_outliers_per_channel: int = 3) -> dict[str, Any]:

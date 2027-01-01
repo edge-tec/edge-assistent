@@ -1316,6 +1316,11 @@ if active_page == "settings":
         with s_wa:
             f_wa_phone_id = st.text_input("WhatsApp Phone Number ID", value=settings.whatsapp_phone_number_id)
             f_wa_token = st.text_input("WhatsApp Cloud API Access Token", value=settings.whatsapp_access_token, type="password")
+            f_wa_broadcast = st.text_input(
+                "WhatsApp Auto-Send Receiver Phone (with country code)",
+                value=settings.whatsapp_broadcast_to,
+                placeholder="8801XXXXXXXXX",
+            )
             f_wa_verify = st.text_input("WhatsApp Webhook Verify Token", value=settings.whatsapp_verify_token)
 
         st.divider()
@@ -1398,6 +1403,7 @@ if active_page == "settings":
                 "PUBLIC_BASE_URL": f_pub_url.rstrip("/"),
                 "WHATSAPP_PHONE_NUMBER_ID": f_wa_phone_id,
                 "WHATSAPP_ACCESS_TOKEN": f_wa_token,
+                "WHATSAPP_BROADCAST_TO": f_wa_broadcast.strip(),
                 "WHATSAPP_VERIFY_TOKEN": f_wa_verify,
                 "META_WEBHOOK_VERIFY_TOKEN": f_meta_verify,
                 "META_APP_SECRET": f_meta_secret,
@@ -1442,11 +1448,44 @@ if active_page == "spy":
     from modules.trend_spy import TrendSpyEngine
 
     spy_engine = TrendSpyEngine(settings=settings)
-    st.subheader(":material/trending_up: কম্পিটিটর ও ভাইরাল ট্রেন্ড স্পাই (YouTube + Facebook)")
+    st.subheader(":material/trending_up: কম্পিটিটর ও ভাইরাল ট্রেন্ড স্পাই (YouTube + Facebook) + অটো হুক অপটিমাইজার")
     st.caption(
-        "কম্পিটিটর YouTube চ্যানেল (@handle বা URL) অথবা Facebook নিশ অ্যাড করুন — কোন ভিডিও হঠাৎ ভাইরাল হচ্ছে (Outlier) "
-        "তা লাইভ ধরে আপনার জন্য আরও শক্তিশালী বাংলা কাউন্টার-টপিক ও ৩ সেকেন্ডের হুক তৈরি করবে।"
+        "কম্পিটিটর YouTube চ্যানেল (@handle বা URL) অথবা Facebook নিশ অ্যাড করুন — ব্যাকগ্রাউন্ড ওয়ার্কার প্রতি ৬ ঘণ্টায় স্বয়ংক্রিয়ভাবে ভাইরাল ট্রেন্ড স্ক্যান করে "
+        "আপনার জন্য শক্তিশালী বাংলা কাউন্টার-টপিক ও ৩ সেকেন্ডের হুক তৈরি করে।"
     )
+
+    with st.expander("🎯 রিয়েল-টাইম কমেন্ট ও ভিউয়ার সাজেশন → অটো স্ক্রিপ্ট হুক অপটিমাইজার", expanded=False):
+        from modules.audience_hook_optimizer import AudienceHookOptimizer
+        opt_c1, opt_c2 = st.columns(2)
+        with opt_c1:
+            opt_topic = st.text_input("ভিডিওর বিষয় / টপিক", placeholder="যেমন: মিরপুরে কম দামে ফ্যামিলি ফ্ল্যাট বা ফটোগ্রাফি টিপস", key="opt_hook_topic")
+            opt_cur_hook = st.text_input("বর্তমান স্ক্রিপ্ট হুক (ঐচ্ছিক)", placeholder="আপনার বর্তমান প্রথম লাইন", key="opt_hook_cur")
+        with opt_c2:
+            opt_extra = st.text_area("অতিরিক্ত ভিউয়ার কমেন্ট / সাজেশন (ঐচ্ছিক, প্রতি লাইনে একটি)", height=108, key="opt_hook_extra")
+        opt_save_rule = st.checkbox("অপটিমাইজড রুলটি ভবিষ্যতের সব স্ক্রিপ্টের জন্য স্বয়ংক্রিয়ভাবে সেভ করুন (ai_learnings)", value=True, key="opt_hook_save")
+        if st.button("⚡ লাইভ কমেন্ট বিশ্লেষণ করে হুক অপটিমাইজ করুন", type="primary", key="opt_hook_run"):
+            if opt_topic.strip():
+                with st.spinner("লাইভ কমেন্ট ও ভিউয়ার সাজেশন বিশ্লেষণ করা হচ্ছে..."):
+                    extra_list = [ln.strip() for ln in opt_extra.splitlines() if ln.strip()]
+                    opt_res = AudienceHookOptimizer(settings).optimize_script_hook(
+                        topic=opt_topic.strip(),
+                        current_hook=opt_cur_hook.strip(),
+                        custom_comments=extra_list,
+                        save_learning_rule=opt_save_rule,
+                    )
+                st.success(f"✅ {opt_res['comments_analyzed']}টি রিয়েল-টাইম কমেন্ট বিশ্লেষণ সম্পন্ন ({opt_res['provider']})")
+                st.markdown(f"**🔥 আপগ্রেডেড টপিক:** {opt_res['upgraded_topic']}")
+                st.markdown(f"**🎣 সেরা ৩-সেকেন্ড হুক:** {opt_res['rewritten_hook']}")
+                if opt_res.get("recommended_hooks"):
+                    st.markdown("**বিকল্প হুকসমূহ:**")
+                    for hk in opt_res["recommended_hooks"]:
+                        st.markdown(f"- {hk}")
+                if opt_res.get("cta_line"):
+                    st.info(f"💬 CTA: {opt_res['cta_line']}")
+                if opt_res.get("saved_learning_id"):
+                    st.caption(f"🧠 অটো-লার্নিং রুল #{opt_res['saved_learning_id']} সেভ হয়েছে — পরের ভিডিও স্ক্রিপ্টে স্বয়ংক্রিয়ভাবে যুক্ত হবে।")
+            else:
+                st.warning("আগে একটি ভিডিওর বিষয় / টপিক লিখুন।")
 
     spy_col1, spy_col2 = st.columns([1.15, 1.35])
 

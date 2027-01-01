@@ -32,6 +32,10 @@ class PlatformPublisher:
             targets.add("youtube")
         if cfg.fb_page_id and cfg.fb_page_access_token:
             targets.add("facebook")
+        if cfg.ig_business_account_id and cfg.fb_page_access_token and cfg.public_base_url:
+            targets.add("instagram")
+        if cfg.whatsapp_phone_number_id and (cfg.whatsapp_access_token or cfg.fb_page_access_token) and cfg.whatsapp_broadcast_to:
+            targets.add("whatsapp")
         if cfg.telegram_bot_token and cfg.telegram_chat_id:
             targets.add("telegram")
         return targets
@@ -84,7 +88,31 @@ class PlatformPublisher:
             )
             published.append({"db_id": row_id, "platform": "facebook", "platform_video_id": fb_id})
 
-        # 3. Record local video if neither YT nor FB credentials were configured yet
+        # 3. Instagram Reels Auto-Upload (for short videos when IG_BUSINESS_ACCOUNT_ID + PUBLIC_BASE_URL are set)
+        if "instagram" in targets and script.format == "short":
+            try:
+                from modules.multi_publisher import MultiPlatformEngine
+                ig_caption = f"{script.title}\n\n{script.description[:500]}\n\n{' '.join(script.hashtags[:8])}".strip()
+                ig_res = MultiPlatformEngine(self._settings).publish_instagram_reel(
+                    video_path=video_path,
+                    caption=ig_caption,
+                    delete_local=False,
+                )
+                if ig_res.get("status") == "published":
+                    row_id = self._db.insert_video(
+                        platform="instagram",
+                        platform_video_id=str(ig_res.get("media_id") or ""),
+                        video_format=script.format,
+                        topic=topic,
+                        title=script.title,
+                        hook_text=script.hook_text,
+                        file_path=str(video_path),
+                    )
+                    published.append({"db_id": row_id, "platform": "instagram", "platform_video_id": str(ig_res.get("media_id") or "")})
+            except Exception as exc:
+                logger.warning("Instagram Reels auto-publish skipped: %s", exc)
+
+        # 4. Record local video if no primary social platform succeeded yet
         if not published:
             local_id = f"local_{uuid.uuid4().hex[:10]}"
             row_id = self._db.insert_video(
@@ -98,7 +126,22 @@ class PlatformPublisher:
             )
             published.append({"db_id": row_id, "platform": "local", "platform_video_id": local_id})
 
-        # 4. Automatic Telegram Bot Delivery (whenever TELEGRAM_BOT_TOKEN & TELEGRAM_CHAT_ID are set)
+        # 5. Automatic WhatsApp Cloud API Delivery (when WHATSAPP_PHONE_NUMBER_ID + WHATSAPP_BROADCAST_TO are set)
+        if "whatsapp" in targets:
+            try:
+                from modules.multi_publisher import MultiPlatformEngine
+                wa_caption = f"🎬 {script.title}\n\n{script.description[:400]}\n\n{' '.join(script.hashtags[:6])}".strip()
+                wa_res = MultiPlatformEngine(self._settings).send_whatsapp_video(
+                    to_phone=self._settings.whatsapp_broadcast_to,
+                    video_path=video_path,
+                    caption=wa_caption,
+                )
+                if wa_res.get("status") == "sent":
+                    published.append({"platform": "whatsapp", "status": "sent"})
+            except Exception as exc:
+                logger.warning("WhatsApp auto-delivery failed: %s", exc)
+
+        # 6. Automatic Telegram Bot Delivery (whenever TELEGRAM_BOT_TOKEN & TELEGRAM_CHAT_ID are set)
         tg_ok, tg_msg = self.send_telegram(script, video_path)
         if tg_ok:
             published.append({"platform": "telegram", "status": tg_msg})
@@ -108,7 +151,7 @@ class PlatformPublisher:
         missing = targets - delivered
         if missing:
             logger.warning("Keeping local video for review. Unconfirmed: %s", sorted(missing))
-        elif targets and delivered & {"youtube", "facebook"}:
+        elif targets and delivered & {"youtube", "facebook", "instagram"}:
             cleanup_published_video(video_path, db=self._db)
 
         return published

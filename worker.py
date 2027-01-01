@@ -62,6 +62,23 @@ def watch_facebook_community(ops):
         time.sleep(15)
 
 
+def watch_competitor_trends(ops):
+    """Automated 24/7 competitor viral outlier tracker (scans every 6 hours)."""
+    from modules.trend_spy import TrendSpyEngine
+    time.sleep(45)
+    while True:
+        try:
+            current = live_settings()
+            if current.db_path.resolve() == ops.path.resolve():
+                spy = TrendSpyEngine(current)
+                if spy.list_competitors():
+                    res = spy.scan_all_competitors(max_outliers_per_channel=3)
+                    logging.info("Automated Competitor Trend Spy scan: %s channels", res.get("scanned_channels", 0))
+        except Exception as exc:
+            logging.warning("Competitor Trend Spy cycle error (%s)", type(exc).__name__)
+        time.sleep(6 * 3600)
+
+
 def main():
     cfg = Settings()
     setup_logging(cfg)
@@ -78,6 +95,7 @@ def main():
         threading.Thread(target=deliveries,args=(ops,),daemon=True).start()
         threading.Thread(target=watch_videos,args=(ops,),daemon=True).start()
         threading.Thread(target=watch_facebook_community,args=(ops,),daemon=True).start()
+        threading.Thread(target=watch_competitor_trends,args=(ops,),daemon=True).start()
         next_check = 0
         while True:
             if time.monotonic() >= next_check:

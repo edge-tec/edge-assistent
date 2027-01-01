@@ -1262,6 +1262,88 @@ class VoiceToolRegistry:
         return {**report, "profile":profile_name(weights), "weights":weights,
                 "results":[row | {"idea":ideas[row["name"]]} for row in ranking(report,weights)]}
 
+    def analyze_comments_and_optimize_script_hook(
+        self,
+        topic: str,
+        current_hook: str = "",
+        save_learning_rule: bool = True,
+    ) -> dict[str, Any]:
+        """Analyze real-time Facebook/YouTube/WhatsApp comments & viewer suggestions and automatically rewrite/upgrade the video script hook and topic."""
+        from modules.audience_hook_optimizer import AudienceHookOptimizer
+        self.triggered_actions.append(f"analyze_comments_and_optimize_script_hook({topic[:32]})")
+        return AudienceHookOptimizer(self.settings).optimize_script_hook(
+            topic=topic,
+            current_hook=current_hook,
+            save_learning_rule=save_learning_rule,
+        )
+
+    def add_competitor_channel_to_tracker(
+        self,
+        name: str,
+        channel_ref: str,
+        platform: str = "youtube",
+        niche: str = "",
+    ) -> dict[str, Any]:
+        """Add a competitor YouTube channel (@handle/URL) or Facebook page/niche to 24/7 automated viral tracking."""
+        from modules.trend_spy import TrendSpyEngine
+        self.triggered_actions.append(f"add_competitor_channel_to_tracker({channel_ref[:32]})")
+        return TrendSpyEngine(self.settings).add_competitor(
+            platform=platform,
+            name=name or channel_ref,
+            channel_ref=channel_ref,
+            niche=niche or self.settings.channel_niche,
+        )
+
+    def distribute_latest_video_multiplatform(
+        self,
+        video_path: str = "",
+        caption: str = "",
+        platforms: str = "instagram,whatsapp,telegram",
+    ) -> dict[str, Any]:
+        """Distribute a rendered MP4 video (or the latest generated video) across Instagram Reels, WhatsApp Cloud API, and Telegram."""
+        from pathlib import Path
+        from modules.multi_publisher import MultiPlatformEngine
+        from modules.publisher import PlatformPublisher
+        from modules.script_generator import GeneratedScript
+
+        self.triggered_actions.append(f"distribute_latest_video_multiplatform({platforms})")
+        vp = Path(video_path) if video_path else None
+        if not vp or not vp.is_file():
+            mp4s = sorted(self.settings.output_dir.glob("*.mp4"), key=lambda p: p.stat().st_mtime, reverse=True)
+            vp = mp4s[0] if mp4s else None
+        if not vp or not vp.is_file():
+            return {"ok": False, "error": "কোনো তৈরি করা MP4 ভিডিও পাওয়া যায়নি। আগে একটি ভিডিও তৈরি করুন।"}
+
+        wanted = {p.strip().lower() for p in (platforms or "instagram,whatsapp,telegram").split(",") if p.strip()}
+        text_cap = (caption or f"🎬 {vp.stem}").strip()
+        engine = MultiPlatformEngine(self.settings)
+        results: dict[str, Any] = {}
+
+        if "instagram" in wanted:
+            results["instagram"] = engine.publish_instagram_reel(vp, caption=text_cap, delete_local=False)
+        if "whatsapp" in wanted:
+            results["whatsapp"] = engine.send_whatsapp_video(
+                to_phone=self.settings.whatsapp_broadcast_to,
+                video_path=vp,
+                caption=text_cap,
+            )
+        if "telegram" in wanted:
+            pub = PlatformPublisher(self.settings, self.db)
+            dummy_script = GeneratedScript(
+                format="short",
+                title=text_cap[:95],
+                hook_text=text_cap[:120],
+                narration_script=text_cap,
+                description=text_cap,
+                tags=[],
+                hashtags=[],
+                visual_queries=[],
+            )
+            ok, msg = pub.send_telegram(dummy_script, vp)
+            results["telegram"] = {"status": "sent" if ok else "skipped", "message": msg}
+
+        return {"ok": True, "video_file": str(vp), "results": results}
+
     def as_gemini_tools(self) -> list[Any]:
         """Return bound tool functions ready to pass to google-genai GenerateContentConfig(tools=...)."""
         return [
@@ -1313,4 +1395,7 @@ class VoiceToolRegistry:
             self.save_business_document,
             self.search_business_knowledge,
             self.check_proactive_alerts,
+            self.analyze_comments_and_optimize_script_hook,
+            self.add_competitor_channel_to_tracker,
+            self.distribute_latest_video_multiplatform,
         ]

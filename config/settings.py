@@ -144,6 +144,7 @@ class Settings:
     # WhatsApp Business Cloud API (Meta Graph API v21.0)
     whatsapp_phone_number_id: str = field(default_factory=lambda: os.getenv("WHATSAPP_PHONE_NUMBER_ID", "").strip())
     whatsapp_access_token: str = field(default_factory=lambda: os.getenv("WHATSAPP_ACCESS_TOKEN", "").strip())
+    whatsapp_broadcast_to: str = field(default_factory=lambda: os.getenv("WHATSAPP_BROADCAST_TO", "").strip())
     whatsapp_verify_token: str = field(
         default_factory=lambda: os.getenv("WHATSAPP_VERIFY_TOKEN", "edge_whatsapp_verify").strip()
     )
