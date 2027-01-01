@@ -770,7 +770,7 @@ class VoiceToolRegistry:
         return results
 
     def get_tolet24_live_summary(self) -> dict[str, Any]:
-        """Get a fast, exact real-time summary of ToLet24 (https://tolet24.com): total live listings, available areas count, and latest 5 listings."""
+        """Get the exact real-time LIFETIME summary of ToLet24 (https://tolet24.com): exact total listings across ALL pages, top areas with counts, and latest listings."""
         from modules.tolet24_assistant import ToLet24Client
         self.triggered_actions.append("get_tolet24_live_summary()")
         client = ToLet24Client(
@@ -778,26 +778,20 @@ class VoiceToolRegistry:
             api_key=self.settings.tolet24_api_key,
             env=self.settings.tolet24_env,
             search_url=self.settings.tolet24_search_url,
-            timeout=10,
+            timeout=15,
         )
-        areas_res = client.list_areas()
-        latest_res = client.search_listings(limit=10, page=1, fetch_all=False)
-        raw_areas = areas_res.get("areas")
-        area_list = raw_areas if isinstance(raw_areas, list) else (
-            raw_areas.get("areas") or raw_areas.get("data") or [] if isinstance(raw_areas, dict) else []
-        )
+        full = client.filter_lifetime_listings()
+        items = full.get("listings") or []
         compact_latest = [
             {k: v for k, v in item.items() if v not in ("", None, [])}
-            for item in (latest_res.get("listings") or [])[:8]
+            for item in items[:10]
         ]
         return {
-            "ok": not bool(latest_res.get("error")),
+            "ok": len(items) > 0,
             "site": "https://tolet24.com",
-            "total_listings": latest_res.get("total", latest_res.get("count", 0)),
-            "areas_count": len(area_list),
-            "sample_areas": area_list[:15],
+            "lifetime_total_listings": full.get("lifetime_total_on_site", len(items)),
+            "top_areas_breakdown": full.get("top_matching_areas", []),
             "latest_listings": compact_latest,
-            "error": latest_res.get("error") or areas_res.get("error"),
         }
 
     def search_tolet24_listings(
@@ -809,20 +803,21 @@ class VoiceToolRegistry:
         tenant_type: str = "",
         gender: str = "",
         q: str = "",
-        limit: int = 15,
+        limit: int = 25,
         page: int = 1,
-        fetch_all: bool = False,
+        fetch_all: bool = True,
     ) -> dict[str, Any]:
-        """Search live rental listings on ToLet24 (https://tolet24.com) in real time with exact total count and compact verified results (zero PII)."""
+        """Search & filter across ALL lifetime listings on ToLet24 (no 100-item cap) by area, rent, bedroom, tenant_type, gender, or keyword."""
         from modules.tolet24_assistant import ToLet24Client
-        self.triggered_actions.append(f"search_tolet24_listings(area={area!r}, max_rent={max_rent!r}, limit={limit}, fetch_all={fetch_all})")
+        self.triggered_actions.append(f"search_tolet24_listings(area={area!r}, max_rent={max_rent!r}, page={page})")
         client = ToLet24Client(
             base_url=self.settings.tolet24_api_base,
             api_key=self.settings.tolet24_api_key,
             env=self.settings.tolet24_env,
             search_url=self.settings.tolet24_search_url,
+            timeout=15,
         )
-        raw = client.search_listings(
+        full = client.filter_lifetime_listings(
             area=area,
             q=q,
             min_rent=min_rent,
@@ -830,24 +825,23 @@ class VoiceToolRegistry:
             bedroom=bedroom,
             gender=gender,
             tenant_type=tenant_type,
-            limit=limit,
-            page=page,
-            fetch_all=fetch_all,
         )
-        # Keep full count & pages_fetched, but send compact non-empty listing records (max 25 per LLM turn) so voice/live models never overflow context
-        items = raw.get("listings") or []
+        all_matched = full.get("listings") or []
+        per_page = max(1, min(int(limit), 50)) if int(limit) > 0 else 25
+        start_idx = (max(1, int(page)) - 1) * per_page
+        page_slice = all_matched[start_idx : start_idx + per_page]
         compact = [
             {k: v for k, v in item.items() if v not in ("", None, [])}
-            for item in items[:25]
+            for item in page_slice
         ]
         return {
-            "count": raw.get("count", len(items)),
-            "total": raw.get("total", len(items)),
-            "pages_fetched": raw.get("pages_fetched", 1),
-            "showing_top": len(compact),
+            "lifetime_total_on_site": full.get("lifetime_total_on_site", 0),
+            "total_matching": len(all_matched),
+            "page": max(1, int(page)),
+            "showing_count": len(compact),
+            "top_matching_areas": full.get("top_matching_areas", []),
             "listings": compact,
-            "env": raw.get("env", self.settings.tolet24_env),
-            "error": raw.get("error"),
+            "env": full.get("env", self.settings.tolet24_env),
         }
 
     def get_tolet24_site_knowledge(self, topic: str = "") -> dict[str, Any]:

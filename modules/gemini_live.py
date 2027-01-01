@@ -383,10 +383,10 @@ async def run_live_websocket(
                                 try:
                                     result, is_error = await asyncio.wait_for(
                                         asyncio.to_thread(execute_live_tool, agent.tools, tname, targs),
-                                        timeout=14.0,
+                                        timeout=25.0,
                                     )
                                 except asyncio.TimeoutError:
-                                    result, is_error = {"error": f"Tool '{tname}' timed out after 14s"}, True
+                                    result, is_error = {"error": f"Tool '{tname}' timed out after 25s"}, True
                                 except Exception as exc:
                                     result, is_error = {"error": str(exc)[:180]}, True
                                 with contextlib.suppress(Exception):

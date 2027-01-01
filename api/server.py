@@ -15,6 +15,7 @@ from modules.legal_pages import (
 )
 from modules.tolet24_assistant import (
     ToLet24Client,
+    invalidate_tolet24_catalog_cache,
     record_tolet24_webhook_event,
     verify_tolet24_webhook_signature,
 )
@@ -257,6 +258,7 @@ async def receive_tolet24_webhook(
         payload = {}
     event_name = str(payload.get("event") or payload.get("type") or "unknown")
     event_id = record_tolet24_webhook_event(cfg.db_path, event_name, raw_body.decode("utf-8", errors="replace"))
+    invalidate_tolet24_catalog_cache()
     return {"status": "received", "event_id": event_id, "event": event_name}
 
 

@@ -146,6 +146,27 @@ def record_tolet24_webhook_event(db_path: Path, event_name: str, payload_json: s
         conn.close()
 
 
+_CATALOG_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+_CATALOG_TTL_SEC = 180.0
+
+
+def invalidate_tolet24_catalog_cache() -> None:
+    """Clear the in-memory lifetime catalog cache (called on ToLet24 webhooks)."""
+    _CATALOG_CACHE.clear()
+
+
+def _parse_rent_num(val: Any) -> int | None:
+    if isinstance(val, (int, float)):
+        return int(val)
+    m = re.search(r"\d[\d,]*", str(val or ""))
+    if not m:
+        return None
+    try:
+        return int(m.group(0).replace(",", ""))
+    except ValueError:
+        return None
+
+
 class ToLet24Client:
     """Live HTTP client for the ToLet24 Edge API v1."""
 
@@ -218,7 +239,8 @@ class ToLet24Client:
         seen_ids: set[str] = set()
         total: int | None = None
         cur_page = start_page
-        max_pages = 50 if fetch_all or target_limit == 0 else max(1, (target_limit + per_page - 1) // per_page + 1)
+        # No artificial page cap when fetch_all=True or target_limit==0 (supports lifetime unlimited listings)
+        max_pages = 10000 if (fetch_all or target_limit == 0) else max(1, (target_limit + per_page - 1) // per_page + 1)
 
         try:
             for _ in range(max_pages):
@@ -238,7 +260,7 @@ class ToLet24Client:
                         or payload.get("total_count")
                         or ((payload.get("meta") or {}).get("total"))
                     )
-                    if isinstance(raw_total, int):
+                    if isinstance(raw_total, int) and raw_total > len(raw_items):
                         total = raw_total
                 if not raw_items:
                     break
@@ -282,6 +304,89 @@ class ToLet24Client:
                 "source": url,
                 "error": str(exc)[:180],
             }
+
+    def fetch_lifetime_catalog(self, force_refresh: bool = False) -> list[dict[str, Any]]:
+        """Fetch and cache ALL lifetime listings across every page on ToLet24 (auto-refreshes every 3 min or on webhook)."""
+        cache_key = f"{self.base_url}|{self.env}"
+        cached = _CATALOG_CACHE.get(cache_key)
+        if not force_refresh and cached and (time.time() - cached[0]) < _CATALOG_TTL_SEC:
+            return cached[1]
+        res = self.search_listings(limit=0, page=1, fetch_all=True)
+        items = res.get("listings") or []
+        if items:
+            _CATALOG_CACHE[cache_key] = (time.time(), items)
+        return items
+
+    def filter_lifetime_listings(
+        self,
+        area: str = "",
+        q: str = "",
+        min_rent: int | None = None,
+        max_rent: int | None = None,
+        bedroom: int | None = None,
+        gender: str = "",
+        tenant_type: str = "",
+        furnishing: str = "",
+        amenities: str = "",
+        force_refresh: bool = False,
+    ) -> dict[str, Any]:
+        """Search & filter across ALL lifetime listings on ToLet24 (no 100-item limit ever)."""
+        catalog = self.fetch_lifetime_catalog(force_refresh=force_refresh)
+        area_l = area.strip().lower()
+        q_l = q.strip().lower()
+        gender_l = gender.strip().lower()
+        tenant_l = tenant_type.strip().lower()
+        furn_l = furnishing.strip().lower()
+        amen_l = amenities.strip().lower()
+
+        matched: list[dict[str, Any]] = []
+        for item in catalog:
+            blob = " ".join(str(v) for v in item.values()).lower()
+            if area_l and area_l not in str(item.get("area", "")).lower() and area_l not in blob:
+                continue
+            if q_l and q_l not in blob:
+                continue
+            rent_val = _parse_rent_num(item.get("rent_bdt"))
+            if min_rent is not None and (rent_val is None or rent_val < int(min_rent)):
+                continue
+            if max_rent is not None and (rent_val is None or rent_val > int(max_rent)):
+                continue
+            if bedroom is not None:
+                bed_val = _parse_rent_num(item.get("bedroom"))
+                if bed_val is None or bed_val != int(bedroom):
+                    continue
+            if gender_l and gender_l != "any" and gender_l not in str(item.get("gender", "")).lower() and gender_l not in blob:
+                continue
+            if tenant_l and tenant_l not in str(item.get("tenant_type", "")).lower() and tenant_l not in blob:
+                continue
+            if furn_l and furn_l not in str(item.get("furnishing", "")).lower() and furn_l not in blob:
+                continue
+            if amen_l and amen_l not in str(item.get("amenities", "")).lower() and amen_l not in blob:
+                continue
+            matched.append(item)
+
+        # If local Bangla/Banglish area alias didn't match raw strings, also query server-side search API (which has Bangla/Banglish area mapping)
+        if not matched and (area_l or q_l):
+            api_res = self.search_listings(
+                area=area, q=q, min_rent=min_rent, max_rent=max_rent,
+                bedroom=bedroom, gender=gender, tenant_type=tenant_type,
+                furnishing=furnishing, amenities=amenities, limit=0, fetch_all=True,
+            )
+            matched = api_res.get("listings") or []
+
+        area_counts: dict[str, int] = {}
+        for m in matched:
+            a = str(m.get("area") or "Other").strip() or "Other"
+            area_counts[a] = area_counts.get(a, 0) + 1
+        top_areas = sorted(area_counts.items(), key=lambda kv: kv[1], reverse=True)[:12]
+
+        return {
+            "lifetime_total_on_site": len(catalog),
+            "total_matching": len(matched),
+            "top_matching_areas": [{"area": k, "count": v} for k, v in top_areas],
+            "listings": matched,
+            "env": self.env,
+        }
 
     def get_listing_by_id(self, listing_id: str | int) -> dict[str, Any]:
         """GET <BASE_URL>/api/v1/listings/{id}?env=production"""
