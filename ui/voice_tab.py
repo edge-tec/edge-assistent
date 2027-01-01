@@ -1994,6 +1994,7 @@ async function startLiveMode() {
     source.connect(analyser);
 
     liveMode = true;
+    if (typeof acquireVoiceKeepAlive === "function") acquireVoiceKeepAlive("Hands-Free Bangla Voice");
     liveStartMs = Date.now();
     liveTimerEl.style.display = "inline-block";
     clearInterval(liveClockTimer);
@@ -2028,6 +2029,7 @@ function stopLiveMode() {
     micStream = null;
   }
   stopPlayback();
+  if (typeof releaseVoiceKeepAlive === "function" && !geminiLiveActive) releaseVoiceKeepAlive();
   startBtn.style.display = "inline-block";
   sendNowBtn.style.display = "none";
   interruptBtn.style.display = "none";
@@ -2839,6 +2841,96 @@ async function loadRecentVideos() {
 loadRecentVideos();
 
 // ============================================================================
+// MOBILE SCREEN-LOCK & BACKGROUND AUDIO PERSISTENCE (WakeLock + MediaSession)
+// ============================================================================
+let _wakeLockSentinel = null;
+let _bgKeepAliveEl = null;
+let _liveBgAudioEl = null;
+let _liveMediaDest = null;
+let _liveSilentOsc = null;
+let _userEndedLiveCall = false;
+let _liveReconnectTimer = null;
+
+// 1-second silent PCM WAV (8kHz mono) keeps Android/iOS media session alive on lock screen
+const _SILENT_WAV_URI = "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
+
+async function acquireVoiceKeepAlive(titleText) {
+  // 1. Screen Wake Lock (prevents auto-sleep while talking)
+  try {
+    if ("wakeLock" in navigator && !_wakeLockSentinel) {
+      _wakeLockSentinel = await navigator.wakeLock.request("screen");
+      _wakeLockSentinel.addEventListener("release", () => { _wakeLockSentinel = null; });
+    }
+  } catch (e) {}
+
+  // 2. Background <audio> element so OS does not suspend audio when screen locks
+  try {
+    if (!_bgKeepAliveEl) {
+      _bgKeepAliveEl = document.createElement("audio");
+      _bgKeepAliveEl.src = _SILENT_WAV_URI;
+      _bgKeepAliveEl.loop = true;
+      _bgKeepAliveEl.playsInline = true;
+      _bgKeepAliveEl.volume = 0.01;
+      _bgKeepAliveEl.style.display = "none";
+      document.body.appendChild(_bgKeepAliveEl);
+    }
+    _bgKeepAliveEl.play().catch(() => {});
+  } catch (e) {}
+
+  // 3. Lock-screen Media Session metadata & controls
+  try {
+    if ("mediaSession" in navigator) {
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: titleText || "Edge Assistant Pro · Live Bangla AI",
+        artist: "Edge Assistant",
+        album: "Live Voice Session",
+        artwork: [{ src: (API_BASE || "") + "/pwa/icon-192.png", sizes: "192x192", type: "image/png" }]
+      });
+      navigator.mediaSession.playbackState = "playing";
+      navigator.mediaSession.setActionHandler("play", () => {
+        if (livePlayCtx && livePlayCtx.state === "suspended") livePlayCtx.resume().catch(() => {});
+        if (audioCtx && audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
+        if (_liveBgAudioEl) _liveBgAudioEl.play().catch(() => {});
+      });
+      navigator.mediaSession.setActionHandler("pause", () => {
+        if (geminiLiveActive) stopGeminiLiveCall("📞 লক-স্ক্রিন থেকে কল শেষ করা হয়েছে।");
+        else if (liveMode) stopLiveMode();
+      });
+      navigator.mediaSession.setActionHandler("stop", () => {
+        if (geminiLiveActive) stopGeminiLiveCall("📞 লক-স্ক্রিন থেকে কল শেষ করা হয়েছে।");
+        else if (liveMode) stopLiveMode();
+      });
+    }
+  } catch (e) {}
+}
+
+function releaseVoiceKeepAlive() {
+  try {
+    if (_wakeLockSentinel) { _wakeLockSentinel.release().catch(() => {}); _wakeLockSentinel = null; }
+  } catch (e) {}
+  try {
+    if (_bgKeepAliveEl) { _bgKeepAliveEl.pause(); }
+  } catch (e) {}
+  try {
+    if ("mediaSession" in navigator) {
+      navigator.mediaSession.playbackState = "none";
+    }
+  } catch (e) {}
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (geminiLiveActive || liveMode) {
+    if (livePlayCtx && livePlayCtx.state === "suspended") livePlayCtx.resume().catch(() => {});
+    if (liveCaptureCtx && liveCaptureCtx.state === "suspended") liveCaptureCtx.resume().catch(() => {});
+    if (audioCtx && audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
+    if (_liveBgAudioEl && _liveBgAudioEl.paused) _liveBgAudioEl.play().catch(() => {});
+    if (document.visibilityState === "visible") {
+      acquireVoiceKeepAlive(geminiLiveActive ? "Edge Assistant · Live Call" : "Hands-Free Bangla Voice");
+    }
+  }
+});
+
+// ============================================================================
 // REAL-TIME GEMINI LIVE 1 PHONE-CALL MODE (16kHz PCM In -> 24kHz PCM Out + Barge-In)
 // ============================================================================
 const liveCallBtn = document.getElementById("liveCallBtn");
@@ -2913,7 +3005,8 @@ function scheduleLivePcm24k(arrayBuffer) {
   audioBuf.getChannelData(0).set(float32);
   const src = livePlayCtx.createBufferSource();
   src.buffer = audioBuf;
-  src.connect(livePlayCtx.destination);
+  src.connect(_liveMediaDest || livePlayCtx.destination);
+  if (_liveBgAudioEl && _liveBgAudioEl.paused) _liveBgAudioEl.play().catch(() => {});
   const now = livePlayCtx.currentTime;
   if (liveNextPlayTime < now + 0.02) liveNextPlayTime = now + 0.02;
   src.start(liveNextPlayTime);
@@ -2943,12 +3036,26 @@ function updateLiveTranscript(ev) {
   if (ev.done) delete liveTranscriptEls[tid];
 }
 
-function stopGeminiLiveCall(reasonText) {
+function stopGeminiLiveCall(reasonText, allowReconnect = false) {
+  if (!allowReconnect) {
+    _userEndedLiveCall = true;
+    clearTimeout(_liveReconnectTimer);
+    _liveReconnectTimer = null;
+  }
   geminiLiveActive = false;
   clearInterval(liveCallTimer);
   liveCallTimer = null;
   if (liveTimerEl) liveTimerEl.style.display = "none";
   flushLiveAudio();
+  if (_liveSilentOsc) {
+    try { _liveSilentOsc.stop(); _liveSilentOsc.disconnect(); } catch (e) {}
+    _liveSilentOsc = null;
+  }
+  if (_liveBgAudioEl) {
+    try { _liveBgAudioEl.pause(); _liveBgAudioEl.srcObject = null; } catch (e) {}
+  }
+  _liveMediaDest = null;
+  if (!allowReconnect && !liveMode) releaseVoiceKeepAlive();
   if (geminiLiveWs) {
     try {
       if (geminiLiveWs.readyState === 1) geminiLiveWs.send(JSON.stringify({ type: "end" }));
@@ -3009,10 +3116,41 @@ async function startGeminiLiveCall() {
         channelCount: 1
       }
     });
+    _userEndedLiveCall = false;
+    clearTimeout(_liveReconnectTimer);
+    acquireVoiceKeepAlive("Edge Assistant · Live Call");
+
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     livePlayCtx = new AudioCtx({ sampleRate: 24000 });
     await livePlayCtx.resume();
     liveNextPlayTime = livePlayCtx.currentTime;
+
+    // Route live PCM audio through a real <audio> MediaStream so mobile lock screen keeps speaking
+    try {
+      if (typeof livePlayCtx.createMediaStreamDestination === "function") {
+        _liveMediaDest = livePlayCtx.createMediaStreamDestination();
+        if (!_liveBgAudioEl) {
+          _liveBgAudioEl = document.createElement("audio");
+          _liveBgAudioEl.playsInline = true;
+          _liveBgAudioEl.autoplay = true;
+          _liveBgAudioEl.style.display = "none";
+          document.body.appendChild(_liveBgAudioEl);
+        }
+        _liveBgAudioEl.srcObject = _liveMediaDest.stream;
+        await _liveBgAudioEl.play().catch(() => {});
+        // Near-inaudible keepalive oscillator prevents mobile OS from suspending silent pauses
+        const osc = livePlayCtx.createOscillator();
+        const g = livePlayCtx.createGain();
+        g.gain.value = 0.00001;
+        osc.frequency.value = 40;
+        osc.connect(g);
+        g.connect(_liveMediaDest);
+        osc.start();
+        _liveSilentOsc = osc;
+      }
+    } catch (e) {
+      _liveMediaDest = null;
+    }
 
     const ws = new WebSocket(buildLiveWsUrl(), sessionToken ? ["edge-live", "edge-auth." + sessionToken] : []);
     ws.binaryType = "arraybuffer";
@@ -3083,7 +3221,16 @@ async function startGeminiLiveCall() {
       if (geminiLiveActive) stopGeminiLiveCall("⚠️ লাইভ কল সংযোগে সমস্যা হয়েছে।");
     };
     ws.onclose = () => {
-      if (geminiLiveActive) stopGeminiLiveCall("📞 লাইভ কল বিচ্ছিন্ন হয়েছে।");
+      if (geminiLiveActive) {
+        if (!_userEndedLiveCall) {
+          stopGeminiLiveCall("🔄 সংযোগ পুনঃস্থাপন হচ্ছে...", true);
+          _liveReconnectTimer = setTimeout(() => {
+            if (!_userEndedLiveCall && !geminiLiveActive) startGeminiLiveCall();
+          }, 1500);
+        } else {
+          stopGeminiLiveCall("📞 লাইভ কল বিচ্ছিন্ন হয়েছে।");
+        }
+      }
     };
   } catch (err) {
     stopGeminiLiveCall("⚠️ মাইক্রোফোন বা সংযোগ শুরু করা যায়নি: " + (err && err.message ? err.message : err));
