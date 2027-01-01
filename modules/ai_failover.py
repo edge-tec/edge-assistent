@@ -232,11 +232,21 @@ class MultiProviderFailoverEngine:
             headers["HTTP-Referer"] = self.settings.public_base_url or "https://assistent.edgetec.org"
             headers["X-Title"] = "Edge Assistant Pro"
 
+        sys_text = system_instruction[:1800] if spec.is_inhouse else system_instruction[:6000]
+        active_tools = tool_schemas
+        if spec.is_inhouse and tool_schemas:
+            inhouse_core = {
+                "get_tolet24_live_summary", "search_tolet24_listings", "get_all_connected_sites_and_details",
+                "get_connected_facebook_page", "read_facebook_page_posts", "read_facebook_post_comments",
+                "read_facebook_messenger_messages", "get_daily_summary",
+            }
+            active_tools = [s for s in tool_schemas if s["function"]["name"] in inhouse_core] or tool_schemas[:8]
+
         messages: list[dict[str, Any]] = [
-            {"role": "system", "content": system_instruction[:6000]},
+            {"role": "system", "content": sys_text},
             {"role": "user", "content": user_text},
         ]
-        timeout = (5, 45) if spec.is_inhouse else (5, 22)
+        timeout = (5, 90) if spec.is_inhouse else (5, 22)
         active_model = spec.model
 
         for hop in range(4):
@@ -244,10 +254,13 @@ class MultiProviderFailoverEngine:
                 "model": active_model,
                 "messages": messages,
                 "temperature": 0.2,
-                "max_tokens": 700,
+                "max_tokens": 350 if spec.is_inhouse else 700,
             }
-            if tool_schemas and hop < 3:
-                body["tools"] = tool_schemas
+            if spec.is_inhouse:
+                body["keep_alive"] = "30m"
+                body["options"] = {"num_ctx": 4096}
+            if active_tools and hop < 3:
+                body["tools"] = active_tools
                 body["tool_choice"] = "auto"
 
             resp = requests.post(url, headers=headers, json=body, timeout=timeout)
