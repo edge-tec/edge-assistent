@@ -61,6 +61,30 @@ class Settings:
     gemini_api_key: str = field(default_factory=lambda: os.getenv("GEMINI_API_KEY", "").strip())
     gemini_model: str = field(default_factory=lambda: os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip())
 
+    # Multi-Provider AI Failover (xAI Grok + Free Open APIs + Zero-Rate-Limit In-House Ollama)
+    ai_primary_provider: str = field(default_factory=lambda: os.getenv("AI_PRIMARY_PROVIDER", "gemini").strip().lower())
+    grok_api_key: str = field(default_factory=lambda: os.getenv("GROK_API_KEY", "").strip())
+    grok_model: str = field(default_factory=lambda: os.getenv("GROK_MODEL", "grok-3-mini").strip())
+    groq_api_key: str = field(default_factory=lambda: os.getenv("GROQ_API_KEY", "").strip())
+    groq_model: str = field(default_factory=lambda: os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile").strip())
+    openrouter_api_key: str = field(default_factory=lambda: os.getenv("OPENROUTER_API_KEY", "").strip())
+    openrouter_model: str = field(
+        default_factory=lambda: os.getenv("OPENROUTER_MODEL", "meta-llama/llama-3.3-70b-instruct:free").strip()
+    )
+    cerebras_api_key: str = field(default_factory=lambda: os.getenv("CEREBRAS_API_KEY", "").strip())
+    cerebras_model: str = field(default_factory=lambda: os.getenv("CEREBRAS_MODEL", "llama-3.3-70b").strip())
+    mistral_api_key: str = field(default_factory=lambda: os.getenv("MISTRAL_API_KEY", "").strip())
+    mistral_model: str = field(default_factory=lambda: os.getenv("MISTRAL_MODEL", "mistral-small-latest").strip())
+    hf_api_key: str = field(default_factory=lambda: os.getenv("HF_API_KEY", "").strip())
+    hf_model: str = field(default_factory=lambda: os.getenv("HF_MODEL", "Qwen/Qwen2.5-72B-Instruct").strip())
+    inhouse_llm_enabled: bool = field(
+        default_factory=lambda: _as_bool(os.getenv("INHOUSE_LLM_ENABLED"), default=False)
+    )
+    inhouse_llm_url: str = field(
+        default_factory=lambda: os.getenv("INHOUSE_LLM_URL", "http://127.0.0.1:11434/v1").strip().rstrip("/")
+    )
+    inhouse_llm_model: str = field(default_factory=lambda: os.getenv("INHOUSE_LLM_MODEL", "qwen2.5:7b").strip())
+
     voice_fallback_url: str = field(default_factory=lambda: os.getenv("VOICE_FALLBACK_URL", "").strip())
     voice_fallback_model: str = field(default_factory=lambda: os.getenv("VOICE_FALLBACK_MODEL", "").strip())
     voice_fallback_key: str = field(default_factory=lambda: os.getenv("VOICE_FALLBACK_KEY", "").strip())

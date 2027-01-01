@@ -1083,6 +1083,36 @@ if active_page == "settings":
             f_tts_voice = st.selectbox("Fallback / Assistant Voice", options=voice_opts, index=v_idx)
 
         st.divider()
+        st.markdown("#### 1B. Multi-API Auto-Failover (Grok + Free Open APIs + Zero-Rate-Limit In-House AI)")
+        st.caption("Gemini-র রেট লিমিট শেষ হলে বা এরর হলে সিস্টেম স্বয়ংক্রিয়ভাবে নিচের সক্রিয় API অথবা লোকাল In-House AI (Ollama)-এ সুইচ করবে এবং আপনাকে বাংলায় জানিয়ে দেবে।")
+        _prov_opts = ["gemini", "inhouse_ollama", "grok", "groq", "openrouter", "cerebras", "mistral", "huggingface"]
+        f_primary_ai = st.selectbox(
+            "Primary AI Engine",
+            options=_prov_opts,
+            index=_prov_opts.index(settings.ai_primary_provider) if settings.ai_primary_provider in _prov_opts else 0,
+            help="ডিফল্ট: gemini (রেট লিমিট হলে অটো-সুইচ)। জিরো-রেট-লিমিট লোকাল AI প্রথম পছন্দ করতে 'inhouse_ollama' বেছে নিন।",
+        )
+        fa1, fa2 = st.columns(2)
+        with fa1:
+            f_grok_key = st.text_input("xAI Grok API Key (console.x.ai)", value=settings.grok_api_key, type="password")
+            f_grok_model = st.text_input("Grok Model", value=settings.grok_model)
+            f_groq_key = st.text_input("Groq Free API Key (console.groq.com)", value=settings.groq_api_key, type="password")
+            f_groq_model = st.text_input("Groq Free Model", value=settings.groq_model)
+            f_or_key = st.text_input("OpenRouter Free API Key (openrouter.ai)", value=settings.openrouter_api_key, type="password")
+            f_or_model = st.text_input("OpenRouter Free Model", value=settings.openrouter_model)
+        with fa2:
+            f_cer_key = st.text_input("Cerebras Free API Key (cloud.cerebras.ai)", value=settings.cerebras_api_key, type="password")
+            f_mis_key = st.text_input("Mistral Free API Key (console.mistral.ai)", value=settings.mistral_api_key, type="password")
+            f_hf_key = st.text_input("Hugging Face Free Token (huggingface.co)", value=settings.hf_api_key, type="password")
+            f_inhouse_on = st.checkbox(
+                "Enable In-House Local AI — Ollama (ZERO Rate Limit, 100% Private)",
+                value=settings.inhouse_llm_enabled,
+                help="Hostvra VPS-এ `bash deploy/install_inhouse_ai.sh` চালালেই জিরো রেট লিমিট লোকাল AI চালু হয়ে যাবে।",
+            )
+            f_inhouse_url = st.text_input("In-House Ollama Base URL", value=settings.inhouse_llm_url, placeholder="http://127.0.0.1:11434/v1")
+            f_inhouse_model = st.text_input("In-House Ollama Model", value=settings.inhouse_llm_model, placeholder="qwen2.5:7b")
+
+        st.divider()
         st.markdown("#### 2. Visual Quality, Stock Media, BGM & Watermark")
         s3, s4 = st.columns(2)
         with s3:
@@ -1223,6 +1253,19 @@ if active_page == "settings":
                 "DRY_RUN": str(dry_mode or not ready).lower(),
                 "GEMINI_API_KEY": f_gemini_key,
                 "GEMINI_MODEL": f_gemini_model,
+                "AI_PRIMARY_PROVIDER": f_primary_ai,
+                "GROK_API_KEY": f_grok_key.strip(),
+                "GROK_MODEL": f_grok_model.strip() or "grok-3-mini",
+                "GROQ_API_KEY": f_groq_key.strip(),
+                "GROQ_MODEL": f_groq_model.strip() or "llama-3.3-70b-versatile",
+                "OPENROUTER_API_KEY": f_or_key.strip(),
+                "OPENROUTER_MODEL": f_or_model.strip() or "meta-llama/llama-3.3-70b-instruct:free",
+                "CEREBRAS_API_KEY": f_cer_key.strip(),
+                "MISTRAL_API_KEY": f_mis_key.strip(),
+                "HF_API_KEY": f_hf_key.strip(),
+                "INHOUSE_LLM_ENABLED": "true" if f_inhouse_on else "false",
+                "INHOUSE_LLM_URL": f_inhouse_url.strip().rstrip("/") or "http://127.0.0.1:11434/v1",
+                "INHOUSE_LLM_MODEL": f_inhouse_model.strip() or "qwen2.5:7b",
                 "CHANNEL_NICHE": f_niche,
                 "CONTENT_LANGUAGE": f_language,
                 "TREND_REGION": f_region,

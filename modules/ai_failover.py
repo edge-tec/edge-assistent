@@ -1,0 +1,265 @@
+"""Multi-Provider AI Failover & Zero-Rate-Limit In-House LLM Engine.
+
+Supports OpenAI-compatible chat + full Function/Tool Calling across:
+1. xAI Grok API (https://api.x.ai/v1)
+2. Groq Free API (https://api.groq.com/openai/v1)
+3. Cerebras Free API (https://api.cerebras.ai/v1)
+4. OpenRouter Free API (https://openrouter.ai/api/v1)
+5. Mistral Free API (https://api.mistral.ai/v1)
+6. Hugging Face Free Inference API (https://router.huggingface.co/v1)
+7. In-House Local AI via Ollama (http://127.0.0.1:11434/v1 — ZERO Rate Limit, 100% Private)
+"""
+
+from __future__ import annotations
+
+import inspect
+import json
+import logging
+import typing
+from dataclasses import dataclass
+from typing import Any, Callable
+
+import requests
+
+from config.settings import Settings
+from modules import api_quota
+
+logger = logging.getLogger("modules.ai_failover")
+
+
+@dataclass(frozen=True)
+class ProviderSpec:
+    id: str
+    label: str
+    base_url: str
+    model: str
+    api_key: str
+    is_inhouse: bool = False
+
+
+def _py_type_to_schema(ann: Any) -> str:
+    if ann is int:
+        return "integer"
+    if ann is float:
+        return "number"
+    if ann is bool:
+        return "boolean"
+    origin = typing.get_origin(ann)
+    if origin is typing.Union:
+        args = [a for a in typing.get_args(ann) if a is not type(None)]
+        if args:
+            return _py_type_to_schema(args[0])
+    return "string"
+
+
+def build_openai_tool_schemas(tools: list[Callable[..., Any]]) -> tuple[list[dict[str, Any]], dict[str, Callable[..., Any]]]:
+    """Convert Python tool methods into OpenAI-compatible function tool schemas."""
+    schemas: list[dict[str, Any]] = []
+    tool_map: dict[str, Callable[..., Any]] = {}
+    for fn in tools:
+        name = fn.__name__
+        tool_map[name] = fn
+        sig = inspect.signature(fn)
+        try:
+            hints = typing.get_type_hints(fn)
+        except Exception:
+            hints = {}
+        props: dict[str, Any] = {}
+        req: list[str] = []
+        for pname, param in sig.parameters.items():
+            if pname == "self":
+                continue
+            props[pname] = {"type": _py_type_to_schema(hints.get(pname, str))}
+            if param.default is inspect.Parameter.empty:
+                req.append(pname)
+        doc = " ".join((inspect.getdoc(fn) or name).split())[:320]
+        schemas.append({
+            "type": "function",
+            "function": {
+                "name": name,
+                "description": doc,
+                "parameters": {
+                    "type": "object",
+                    "properties": props,
+                    "required": req,
+                },
+            },
+        })
+    return schemas, tool_map
+
+
+def configured_failover_providers(cfg: Settings) -> list[ProviderSpec]:
+    """Return all configured failover providers in priority order (ends with Zero-Rate-Limit In-House Ollama)."""
+    providers: list[ProviderSpec] = []
+    if cfg.grok_api_key:
+        providers.append(ProviderSpec("grok", "xAI Grok", "https://api.x.ai/v1", cfg.grok_model or "grok-3-mini", cfg.grok_api_key))
+    if cfg.groq_api_key:
+        providers.append(ProviderSpec("groq", "Groq (Free)", "https://api.groq.com/openai/v1", cfg.groq_model or "llama-3.3-70b-versatile", cfg.groq_api_key))
+    if cfg.cerebras_api_key:
+        providers.append(ProviderSpec("cerebras", "Cerebras (Free)", "https://api.cerebras.ai/v1", cfg.cerebras_model or "llama-3.3-70b", cfg.cerebras_api_key))
+    if cfg.openrouter_api_key:
+        providers.append(ProviderSpec("openrouter", "OpenRouter (Free)", "https://openrouter.ai/api/v1", cfg.openrouter_model or "meta-llama/llama-3.3-70b-instruct:free", cfg.openrouter_api_key))
+    if cfg.mistral_api_key:
+        providers.append(ProviderSpec("mistral", "Mistral (Free)", "https://api.mistral.ai/v1", cfg.mistral_model or "mistral-small-latest", cfg.mistral_api_key))
+    if cfg.hf_api_key:
+        providers.append(ProviderSpec("huggingface", "Hugging Face (Free)", "https://router.huggingface.co/v1", cfg.hf_model or "Qwen/Qwen2.5-72B-Instruct", cfg.hf_api_key))
+    if cfg.inhouse_llm_enabled and cfg.inhouse_llm_url and cfg.inhouse_llm_model:
+        providers.append(
+            ProviderSpec(
+                "inhouse_ollama",
+                f"In-House AI ({cfg.inhouse_llm_model})",
+                cfg.inhouse_llm_url.rstrip("/"),
+                cfg.inhouse_llm_model,
+                "ollama",
+                is_inhouse=True,
+            )
+        )
+    return providers
+
+
+def _notify_telegram_switch(cfg: Settings, from_provider: str, to_provider: str, reason: str) -> None:
+    """Send a brief non-blocking Telegram notice when AI automatically fails over."""
+    if not cfg.telegram_bot_token or not cfg.telegram_chat_id:
+        return
+    try:
+        msg = (
+            f"⚡ Edge Assistant AI Auto-Switch\n"
+            f"• From: {from_provider}\n"
+            f"• Active Now: {to_provider}\n"
+            f"• Reason: {reason}"
+        )
+        requests.post(
+            f"https://api.telegram.org/bot{cfg.telegram_bot_token}/sendMessage",
+            json={"chat_id": cfg.telegram_chat_id, "text": msg},
+            timeout=5,
+        )
+    except Exception:
+        pass
+
+
+class MultiProviderFailoverEngine:
+    """Executes chat + tool-calling across Grok, Free Open APIs, and In-House Ollama."""
+
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+
+    def run_chat_with_tools(
+        self,
+        user_text: str,
+        system_instruction: str,
+        tools: list[Callable[..., Any]] | None = None,
+        reason: str = "Gemini rate limit / unavailable",
+        preferred_provider_id: str = "",
+        notify_switch: bool = True,
+    ) -> tuple[str, str] | None:
+        """Try configured providers in order (with tool-calling support) and return (reply_text, provider_label)."""
+        providers = configured_failover_providers(self.settings)
+        if not providers:
+            return None
+        if preferred_provider_id:
+            providers.sort(key=lambda p: 0 if p.id == preferred_provider_id else 1)
+
+        tool_schemas, tool_map = build_openai_tool_schemas(tools or [])
+        # Keep top 16 core tools for smaller models so tool schema stays clean and fast
+        core_names = {
+            "get_tolet24_live_summary", "search_tolet24_listings", "get_tolet24_site_knowledge", "list_tolet24_areas",
+            "get_all_connected_sites_and_details", "get_connected_facebook_page",
+            "read_facebook_page_posts", "read_facebook_post_comments", "reply_to_facebook_comment",
+            "read_facebook_messenger_messages", "reply_to_facebook_messenger_dm", "auto_reply_pending_facebook_comments_and_dms",
+            "get_daily_summary", "get_system_status", "search_live_web", "add_reminder", "list_upcoming_reminders",
+        }
+        selected_schemas = [s for s in tool_schemas if s["function"]["name"] in core_names] or tool_schemas[:16]
+
+        for spec in providers:
+            try:
+                reply = self._call_provider(spec, system_instruction, user_text, selected_schemas, tool_map)
+                if reply:
+                    try:
+                        api_quota.route_event(self.settings.db_path, "fallback", f"Switched to {spec.label} ({reason})", spec.id)
+                    except Exception:
+                        pass
+                    if notify_switch:
+                        _notify_telegram_switch(self.settings, "Gemini", spec.label, reason)
+                        prefix = f"বস, Gemini-র রেট লিমিট বা সমস্যার কারণে আমি স্বয়ংক্রিয়ভাবে {spec.label}-এ সুইচ করেছি। "
+                        return prefix + reply, spec.label
+                    return reply, spec.label
+            except Exception as exc:
+                logger.warning("Failover provider %s failed: %s", spec.label, exc)
+                continue
+        return None
+
+    def _call_provider(
+        self,
+        spec: ProviderSpec,
+        system_instruction: str,
+        user_text: str,
+        tool_schemas: list[dict[str, Any]],
+        tool_map: dict[str, Callable[..., Any]],
+    ) -> str:
+        url = f"{spec.base_url}/chat/completions"
+        headers: dict[str, str] = {"Content-Type": "application/json"}
+        if spec.api_key:
+            headers["Authorization"] = f"Bearer {spec.api_key}"
+        if spec.id == "openrouter":
+            headers["HTTP-Referer"] = self.settings.public_base_url or "https://assistent.edgetec.org"
+            headers["X-Title"] = "Edge Assistant Pro"
+
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": system_instruction[:6000]},
+            {"role": "user", "content": user_text},
+        ]
+        timeout = (5, 45) if spec.is_inhouse else (5, 22)
+
+        for hop in range(4):
+            body: dict[str, Any] = {
+                "model": spec.model,
+                "messages": messages,
+                "temperature": 0.2,
+                "max_tokens": 700,
+            }
+            if tool_schemas and hop < 3:
+                body["tools"] = tool_schemas
+                body["tool_choice"] = "auto"
+
+            resp = requests.post(url, headers=headers, json=body, timeout=timeout)
+            # If a free model does not support tool calling (HTTP 400), retry once without tools
+            if resp.status_code == 400 and "tools" in body:
+                body.pop("tools", None)
+                body.pop("tool_choice", None)
+                resp = requests.post(url, headers=headers, json=body, timeout=timeout)
+            resp.raise_for_status()
+            data = resp.json()
+            choice = (data.get("choices") or [{}])[0]
+            msg = choice.get("message") or {}
+            tool_calls = msg.get("tool_calls") or []
+
+            if tool_calls and tool_map:
+                messages.append(msg)
+                for tc in tool_calls[:4]:
+                    fn_info = tc.get("function") or {}
+                    fname = str(fn_info.get("name") or "")
+                    raw_args = fn_info.get("arguments") or "{}"
+                    try:
+                        args = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
+                    except Exception:
+                        args = {}
+                    fn = tool_map.get(fname)
+                    if fn:
+                        try:
+                            res = fn(**args)
+                        except Exception as exc:
+                            res = {"error": str(exc)[:180]}
+                    else:
+                        res = {"error": f"Unknown tool {fname}"}
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": tc.get("id") or f"call_{hop}_{fname}",
+                        "name": fname,
+                        "content": json.dumps(res, ensure_ascii=False, default=str)[:8000],
+                    })
+                continue
+
+            content = str(msg.get("content") or "").strip()
+            if content:
+                return content[:3500]
+        return ""

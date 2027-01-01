@@ -713,6 +713,21 @@ class BanglaVoiceAgent:
                 provider = "local"
                 yield from local
                 return
+            # Direct primary routing if user chose In-House AI / Grok / Groq / OpenRouter as primary
+            primary_mode = getattr(self.settings, "ai_primary_provider", "gemini") or "gemini"
+            if primary_mode != "gemini" and transcript:
+                from modules.ai_failover import MultiProviderFailoverEngine
+                res = MultiProviderFailoverEngine(self.settings).run_chat_with_tools(
+                    user_text=transcript,
+                    system_instruction=self.system_prompt(),
+                    tools=tools_for_turn,
+                    preferred_provider_id=primary_mode,
+                    notify_switch=False,
+                )
+                if res:
+                    provider = primary_mode
+                    yield _strip_markdown_for_speech(res[0])
+                    return
             transient_failures = 0
             quota_failures = 0
             blocked = None
@@ -780,6 +795,24 @@ class BanglaVoiceAgent:
                 provider = "interrupted"
                 yield "সংযোগ বিচ্ছিন্ন হয়েছে। কোনো কাজ আবার পাঠানোর আগে তার অবস্থা দেখে নিন।"
                 return
+            # Automatic Multi-Provider Failover (Grok -> Groq Free -> Cerebras -> OpenRouter -> Mistral -> HF -> In-House Ollama) with FULL Tools!
+            failover_reason = (
+                "Gemini rate limit / quota" if (quota_failures or isinstance(blocked, api_quota.BudgetExceeded))
+                else "Gemini unavailable"
+            )
+            if transcript:
+                from modules.ai_failover import MultiProviderFailoverEngine
+                multi_res = MultiProviderFailoverEngine(self.settings).run_chat_with_tools(
+                    user_text=transcript,
+                    system_instruction=self.system_prompt(),
+                    tools=tools_for_turn,
+                    reason=failover_reason,
+                    notify_switch=True,
+                )
+                if multi_res:
+                    provider = "fallback"
+                    yield _strip_markdown_for_speech(multi_res[0])
+                    return
             backup = alternate(self.settings,text=transcript or "",audio=audio_bytes,mime=mime_type)
             if backup:
                 provider = "fallback"
@@ -788,11 +821,11 @@ class BanglaVoiceAgent:
             else:
                 provider = "unavailable"
                 if isinstance(blocked,api_quota.BudgetExceeded):
-                    yield f"অ্যাপের অনুরোধসীমা পূর্ণ। প্রায় {blocked.seconds} সেকেন্ড পরে চেষ্টা করুন।"
+                    yield f"অ্যাপের অনুরোধসীমা পূর্ণ। প্রায় {blocked.seconds} সেকেন্ড পরে চেষ্টা করুন, অথবা সেটিংস থেকে Grok, ফ্রি Groq/OpenRouter বা In-House Ollama চালু করুন।"
                 elif blocked:
                     yield "অ্যাপের অনুরোধসীমা যাচাই করা যায়নি।"
                 elif quota_failures:
-                    yield "Gemini অনুরোধের সীমা পূর্ণ। কিছুক্ষণ পরে আবার চেষ্টা করুন।"
+                    yield "বস, Gemini-র রেট লিমিট শেষ হয়ে গেছে। সেটিংস থেকে Grok, ফ্রি Groq/OpenRouter অথবা জিরো-লিমিট In-House AI (Ollama) যোগ করলে আমি স্বয়ংক্রিয়ভাবে সুইচ করে কাজ চালিয়ে যাব।"
                 else:
                     yield "এখন উত্তর পাওয়া যাচ্ছে না। নেটওয়ার্ক ও এআই সেটিংস পরীক্ষা করুন।"
 

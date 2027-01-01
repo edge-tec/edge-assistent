@@ -16,6 +16,10 @@ TTL = 60
 # Dashboard and API share the same live observations, including optional sources.
 SERVICES = {
     "gemini_ai": ("Gemini · text generation","Configured model → alternate models"),
+    "grok_ai": ("xAI Grok · failover AI","Auto-switch on Gemini limit"),
+    "groq_ai": ("Groq Free · failover AI","Ultra-fast free Llama 3.3 70B"),
+    "openrouter_ai": ("OpenRouter Free · failover AI","Free open models"),
+    "inhouse_ollama": ("In-House AI · Ollama (Zero Limit)","100% local private AI"),
     "youtube_data": ("YouTube Data · channel","Public channel lookup"),
     "youtube_oauth": ("YouTube OAuth · channel","Sign in again if expired"),
     "pixabay": ("Pixabay · video search","Pexels"),
@@ -54,6 +58,10 @@ def credentials(cfg):
         "freesound": (cfg.freesound_api_key,),
         "voice_tts": (True,),
         "gemini_ai": (cfg.gemini_api_key, cfg.gemini_model),
+        "grok_ai": (cfg.grok_api_key, cfg.grok_model),
+        "groq_ai": (cfg.groq_api_key, cfg.groq_model),
+        "openrouter_ai": (cfg.openrouter_api_key, cfg.openrouter_model),
+        "inhouse_ollama": (cfg.inhouse_llm_url, cfg.inhouse_llm_model) if cfg.inhouse_llm_enabled else ("", ""),
         "youtube_data": (cfg.youtube_api_key, cfg.youtube_channel_id),
         "youtube_oauth": (oauth, cfg.youtube_channel_id or "*"),
         "pixabay": (cfg.pixabay_api_key,),
@@ -117,6 +125,14 @@ def _probe(name, values, path=None):
                                     headers={"Authorization":key}, **options)
         elif name == "telegram":
             response = requests.get(f"https://api.telegram.org/bot{key}/getChat", params={"chat_id":target}, **options)
+        elif name == "grok_ai":
+            response = requests.get("https://api.x.ai/v1/models", headers={"Authorization": "Bearer " + key}, **options)
+        elif name == "groq_ai":
+            response = requests.get("https://api.groq.com/openai/v1/models", headers={"Authorization": "Bearer " + key}, **options)
+        elif name == "openrouter_ai":
+            response = requests.get("https://openrouter.ai/api/v1/models", headers={"Authorization": "Bearer " + key}, **options)
+        elif name == "inhouse_ollama":
+            response = requests.get(f"{key.rstrip('/')}/models", **options)
         elif name == "tolet24_api":
             response = requests.get(
                 f"{target.rstrip('/')}/api/v1/areas",
@@ -140,6 +156,10 @@ def _probe(name, values, path=None):
         if response.status_code != 200:
             return "unverified"
         data = response.json()
+        if name in ("grok_ai", "groq_ai", "openrouter_ai", "inhouse_ollama"):
+            if isinstance(data, dict) and isinstance(data.get("data"), list):
+                return "connected"
+            return "unverified"
         if name == "tolet24_api":
             if isinstance(data, list) or (isinstance(data, dict) and "error" not in data):
                 return "connected"
