@@ -1075,6 +1075,131 @@ LIVE_VOICE_WIDGET_HTML = """
     cursor: pointer;
   }
 
+  /* High-Contrast Professional Drafts & Text Box System (Light + Dark) */
+  .panel-hdr-pro {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    font-weight: 700;
+    font-size: 0.98rem;
+    color: #1D4ED8;
+    margin-bottom: 12px;
+  }
+  body:not(.theme-light) .panel-hdr-pro { color: #93C5FD; }
+  .draft-item {
+    cursor: pointer;
+    padding: 11px 12px;
+    margin-bottom: 8px;
+    border-radius: 12px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    transition: border-color 0.15s ease, background 0.15s ease, box-shadow 0.15s ease;
+  }
+  .draft-item:hover {
+    border-color: #3B82F6;
+    box-shadow: 0 3px 10px rgba(37, 99, 235, 0.08);
+  }
+  .draft-item.active {
+    background: #EFF6FF;
+    border: 1.5px solid #2563EB;
+    box-shadow: 0 4px 12px rgba(37, 99, 235, 0.12);
+  }
+  body:not(.theme-light) .draft-item.active {
+    background: rgba(37, 99, 235, 0.22);
+    border-color: #60A5FA;
+  }
+  .draft-title {
+    font-size: 0.88rem;
+    font-weight: 700;
+    color: var(--text);
+    margin-bottom: 4px;
+    line-height: 1.35;
+  }
+  .draft-item.active .draft-title { color: #1E3A8A; }
+  body:not(.theme-light) .draft-item.active .draft-title { color: #F8FAFC; }
+  .draft-meta {
+    font-size: 0.74rem;
+    color: var(--muted);
+    display: flex;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .draft-file-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 8px;
+    background: #EFF6FF;
+    color: #1D4ED8;
+    font-size: 0.76rem;
+    font-weight: 600;
+    font-family: monospace;
+  }
+  body:not(.theme-light) .draft-file-pill {
+    background: rgba(37, 99, 235, 0.20);
+    color: #93C5FD;
+  }
+  .pro-field-label {
+    display: block;
+    font-size: 0.76rem;
+    font-weight: 700;
+    color: var(--muted);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    margin: 10px 0 5px 2px;
+  }
+  .pro-input, .pro-textarea, .mem-add input, .mem-add select {
+    width: 100%;
+    background: #F8FAFC !important;
+    color: #0F172A !important;
+    border: 1.5px solid #CBD5E1 !important;
+    border-radius: 12px !important;
+    padding: 11px 14px !important;
+    font-size: 0.91rem !important;
+    line-height: 1.6 !important;
+    outline: none !important;
+    transition: border-color 0.15s ease, box-shadow 0.15s ease, background 0.15s ease !important;
+  }
+  .pro-input:focus, .pro-textarea:focus, .mem-add input:focus, .mem-add select:focus {
+    background: #FFFFFF !important;
+    border-color: #2563EB !important;
+    box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.16) !important;
+  }
+  body:not(.theme-light) .pro-input,
+  body:not(.theme-light) .pro-textarea,
+  body:not(.theme-light) .mem-add input,
+  body:not(.theme-light) .mem-add select {
+    background: #0F172A !important;
+    color: #F8FAFC !important;
+    border-color: rgba(148, 163, 184, 0.28) !important;
+  }
+  body:not(.theme-light) .pro-input:focus,
+  body:not(.theme-light) .pro-textarea:focus {
+    background: #111C33 !important;
+    border-color: #60A5FA !important;
+    box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.22) !important;
+  }
+  .pro-save-btn {
+    background: #1D4ED8 !important;
+    color: #FFFFFF !important;
+    border: none !important;
+    font-weight: 600 !important;
+  }
+  .pro-danger-btn {
+    background: #FEF2F2 !important;
+    color: #DC2626 !important;
+    border: 1px solid #FECACA !important;
+    font-weight: 600 !important;
+  }
+  body:not(.theme-light) .pro-danger-btn {
+    background: rgba(220, 38, 38, 0.16) !important;
+    color: #FCA5A5 !important;
+    border-color: rgba(248, 113, 113, 0.35) !important;
+  }
+
   /* Mobile Bottom Nav & Responsive Breakpoint */
   .mobile-topbar, .mobile-bottom-nav { display: none; }
   @media (max-width: 900px) {
@@ -1368,27 +1493,27 @@ LIVE_VOICE_WIDGET_HTML = """
     <div id="execList">লোড হচ্ছে...</div>
   </div>
 
-  <div id="draftsPanel" class="memory-panel" style="max-width:860px;">
-    <div class="panel-hdr" style="color:#FBBF24;justify-content:space-between;flex-wrap:wrap;gap:8px;">
+  <div id="draftsPanel" class="memory-panel" style="max-width:100%;">
+    <div class="panel-hdr-pro">
       <span style="display:flex;align-items:center;gap:8px;">
         <svg class="ic" aria-hidden="true" viewBox="0 0 24 24"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
         <span>এজেন্ট ড্রাফট ফোল্ডার (রিয়েল-টাইম ডিটেইলস)</span>
       </span>
-      <span id="draftsDirLabel" style="font-size:0.75rem;color:#94A3B8;font-family:monospace;">drafts/</span>
+      <span id="draftsDirLabel" class="draft-file-pill">drafts/</span>
     </div>
-    <div class="mem-add" style="margin-bottom:10px;">
-      <select id="draftsFilter">
+    <div class="mem-add" style="margin-bottom:12px;">
+      <select id="draftsFilter" style="width:auto;min-width:150px;">
         <option value="all">সব ড্রাফট</option>
         <option value="facebook_post">ফেসবুক পোস্ট</option>
         <option value="client_proposal">ক্লায়েন্ট প্রপোজাল</option>
       </select>
-      <input id="draftsSearch" type="text" placeholder="ড্রাফট খুঁজুন..." style="flex:1.5;min-width:150px;" />
-      <button id="draftsRefreshBtn" class="btn" style="background:#1E293B;color:#E2E8F0;padding:8px 14px;min-height:38px;">🔄 রিফ্রেশ</button>
+      <input id="draftsSearch" type="text" placeholder="🔍 ড্রাফট খুঁজুন..." style="flex:1.5;min-width:180px;" />
+      <button id="draftsRefreshBtn" class="btn pro-save-btn" style="padding:8px 16px;min-height:42px;width:auto;">🔄 রিফ্রেশ</button>
     </div>
-    <div style="display:grid;grid-template-columns:minmax(220px,1fr) minmax(280px,1.55fr);gap:12px;align-items:start;">
-      <div id="draftsFolderList" style="max-height:340px;overflow-y:auto;background:#10131C;border:1px solid rgba(255,255,255,0.08);border-radius:12px;padding:8px;">লোড হচ্ছে...</div>
-      <div id="draftDetailBox" style="background:#10131C;border:1px solid rgba(255,255,255,0.08);border-radius:12px;padding:12px;min-height:240px;">
-        <div style="color:#94A3B8;font-size:0.86rem;">বাম পাশের ফোল্ডার লিস্ট থেকে যেকোনো একটি ড্রাফটে ক্লিক করলে এখানে তার সম্পূর্ণ ডিটেইলস রিয়েল-টাইমে দেখাবে।</div>
+    <div style="display:grid;grid-template-columns:minmax(240px,1fr) minmax(300px,1.65fr);gap:14px;align-items:start;">
+      <div id="draftsFolderList" style="max-height:400px;overflow-y:auto;background:var(--surface-2);border:1px solid var(--border);border-radius:14px;padding:10px;">লোড হচ্ছে...</div>
+      <div id="draftDetailBox" style="background:var(--surface-2);border:1px solid var(--border);border-radius:14px;padding:16px;min-height:260px;">
+        <div style="color:var(--muted);font-size:0.88rem;">বাম পাশের ফোল্ডার লিস্ট থেকে যেকোনো একটি ড্রাফটে ক্লিক করলে এখানে তার সম্পূর্ণ ডিটেইলস রিয়েল-টাইমে দেখাবে।</div>
       </div>
     </div>
   </div>
@@ -2488,11 +2613,9 @@ async function refreshDraftsFolder() {
       const icon = it.action_type === "client_proposal" ? "💼" : "📘";
       const safeTitle = (it.title || "").replace(/</g, "&lt;");
       return (
-        `<div onclick="selectDraftItem(${it.id})" style="cursor:pointer;padding:9px 10px;margin-bottom:6px;border-radius:10px;` +
-        `background:${active ? "rgba(251,191,36,0.16)" : "rgba(255,255,255,0.03)"};` +
-        `border:1px solid ${active ? "rgba(251,191,36,0.5)" : "rgba(255,255,255,0.07)"};">` +
-        `<div style="font-size:0.85rem;font-weight:600;color:#F8FAFC;margin-bottom:3px;">${icon} #${it.id} ${safeTitle}</div>` +
-        `<div style="font-size:0.74rem;color:#94A3B8;display:flex;justify-content:space-between;gap:6px;">` +
+        `<div class="draft-item ${active ? "active" : ""}" onclick="selectDraftItem(${it.id})">` +
+        `<div class="draft-title">${icon} #${it.id} ${safeTitle}</div>` +
+        `<div class="draft-meta">` +
         `<span>${escapeText(it.status)} · ${it.word_count || 0} words</span>` +
         `<span>${escapeText(it.created_at || "")}</span>` +
         `</div></div>`
@@ -2517,18 +2640,20 @@ function renderSelectedDraftDetail() {
   const safeContent = (it.content || "").replace(/</g, "&lt;");
   const safeFile = (it.file_name || "draft.md").replace(/</g, "&lt;");
   draftDetailBox.innerHTML =
-    `<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;margin-bottom:8px;">` +
-    `<span style="font-size:0.78rem;color:#FBBF24;font-family:monospace;">📄 drafts/${safeFile} · [${escapeText(it.status)}] · ${escapeText(it.created_at || "")}</span>` +
-    `<span style="font-size:0.76rem;color:#94A3B8;">${it.word_count || 0} words · ${it.char_count || 0} chars</span>` +
+    `<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px;">` +
+    `<span class="draft-file-pill">📄 drafts/${safeFile} · ${escapeText(it.status)}</span>` +
+    `<span style="font-size:0.78rem;color:var(--muted);font-weight:500;">${it.word_count || 0} words · ${it.char_count || 0} chars · ${escapeText(it.created_at || "")}</span>` +
     `</div>` +
-    `<input id="draftEditTitle" type="text" value="${safeTitle}" style="width:100%;background:#0B0F1A;color:#F8FAFC;border:1px solid rgba(255,255,255,0.14);border-radius:10px;padding:8px 10px;font-size:0.9rem;font-weight:600;margin-bottom:8px;" />` +
-    `<textarea id="draftEditContent" rows="9" style="width:100%;background:#0B0F1A;color:#E2E8F0;border:1px solid rgba(255,255,255,0.14);border-radius:10px;padding:10px;font-size:0.86rem;line-height:1.55;resize:vertical;margin-bottom:10px;">${safeContent}</textarea>` +
-    `<div style="display:flex;flex-wrap:wrap;gap:6px;">` +
-    `<button class="chip" onclick="saveDraftEdit(${it.id})" style="background:rgba(52,211,153,0.16);border-color:rgba(52,211,153,0.45);color:#34D399;">💾 সেভ</button>` +
+    `<label class="pro-field-label" for="draftEditTitle">শিরোনাম (Title)</label>` +
+    `<input id="draftEditTitle" class="pro-input" type="text" value="${safeTitle}" style="font-weight:600;margin-bottom:4px;" />` +
+    `<label class="pro-field-label" for="draftEditContent">সম্পূর্ণ ড্রাফট কন্টেন্ট (এডিটযোগ্য)</label>` +
+    `<textarea id="draftEditContent" class="pro-textarea" rows="10" style="resize:vertical;margin-bottom:12px;">${safeContent}</textarea>` +
+    `<div style="display:flex;flex-wrap:wrap;gap:8px;">` +
+    `<button class="chip pro-save-btn" onclick="saveDraftEdit(${it.id})">💾 সেভ করুন</button>` +
     `<button class="chip" onclick="copySelectedDraft()">📋 কপি</button>` +
     `<button class="chip" onclick="pubExecFB(${it.id}).then(refreshDraftsFolder)">📘 FB পাবলিশ</button>` +
     `<button class="chip" onclick="sendExecTG(${it.id}).then(refreshDraftsFolder)">✈️ টেলিগ্রাম</button>` +
-    `<button class="chip" onclick="delDraftItem(${it.id})" style="color:#FDA4AF;border-color:rgba(253,164,175,0.35);">🗑️ ডিলিট</button>` +
+    `<button class="chip pro-danger-btn" onclick="delDraftItem(${it.id})">🗑️ ডিলিট</button>` +
     `</div>`;
 }
 
