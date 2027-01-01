@@ -1112,19 +1112,27 @@ if active_page == "ai_engines":
             st.rerun()
 
     if st.button("⚡ লাইভ টেস্ট করুন (Active Failover / In-House AI)", key="test_ai_engine_btn"):
-        from modules.ai_failover import MultiProviderFailoverEngine
-        with st.spinner("লাইভ AI ইঞ্জিন টেস্ট হচ্ছে..."):
-            res = MultiProviderFailoverEngine(settings).run_chat_with_tools(
-                user_text="হ্যালো, এক বাক্যে বাংলায় নিজের পরিচয় দাও।",
-                system_instruction="You are Edge Assistant. Reply concisely in natural Bangladeshi Bangla.",
-                tools=[],
-                preferred_provider_id="" if settings.ai_primary_provider == "gemini" else settings.ai_primary_provider,
-                notify_switch=False,
-            )
-        if res:
-            st.success(f"✅ সফল ({res[1]}): {res[0]}")
+        from config.settings import live_settings
+        from modules.ai_failover import MultiProviderFailoverEngine, configured_failover_providers
+        fresh_cfg = live_settings()
+        provs = configured_failover_providers(fresh_cfg)
+        if not provs:
+            st.warning("কোনো Failover বা In-House AI সেভ করা নেই। আগে উপরে API Key দিয়ে বা Ollama টিক দিয়ে **Save AI Engine Settings** চাপুন।")
         else:
-            st.warning("কোনো Failover বা In-House AI সক্রিয় পাওয়া যায়নি। উপরে অন্তত একটি API Key দিন অথবা In-House Ollama চালু করুন।")
+            eng = MultiProviderFailoverEngine(fresh_cfg)
+            for spec in provs:
+                with st.spinner(f"টেস্ট হচ্ছে: {spec.label}..."):
+                    try:
+                        reply = eng._call_provider(
+                            spec,
+                            "You are Edge Assistant. Reply in one short natural Bangladeshi Bangla sentence.",
+                            "হ্যালো, এক বাক্যে বাংলায় নিজের পরিচয় দাও।",
+                            [],
+                            {},
+                        )
+                        st.success(f"✅ {spec.label}: {reply}")
+                    except Exception as exc:
+                        st.error(f"❌ {spec.label} ব্যর্থ: {str(exc)[:220]}")
 
 # ------------------------------------------------------------------------------
 # TAB 7: 100% Visual Settings + 1-Click YouTube OAuth Login
