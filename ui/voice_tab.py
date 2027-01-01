@@ -1407,7 +1407,7 @@ LIVE_VOICE_WIDGET_HTML = """
           <button id="voiceSettings" class="barge-toggle" aria-expanded="false" aria-controls="voiceExtra">☷ Voice settings</button>
         </div>
         <div id="voiceExtra" hidden class="voice-extra">
-          <button id="bargeToggleBtn" class="barge-toggle">Barge-In ON</button>
+          <button id="bargeToggleBtn" class="barge-toggle off">⚡ Barge-In: OFF</button>
           <button id="execToggleBtn">Posts &amp; proposals</button>
           <button onclick="document.getElementById('memToggleBtn').click()">Memory</button>
           <button id="wakeBtn" class="barge-toggle" aria-pressed="false">এই এজ · Wake Word</button>
@@ -1672,7 +1672,7 @@ let analyser = null;
 let outAnalyser = null;
 let vadTimer = null;
 let bargeTimer = null;
-let bargeInEnabled = true;
+let bargeInEnabled = false;
 let bargeLoudFrames = 0;
 let liveStartMs = 0;
 let liveClockTimer = null;
@@ -1824,12 +1824,15 @@ function startBargeInMonitor() {
   clearInterval(bargeTimer);
   if (!liveMode || !bargeInEnabled || !analyser) return;
   bargeLoudFrames = 0;
+  const startedAt = Date.now();
   const buf = new Uint8Array(analyser.fftSize);
   bargeTimer = setInterval(() => {
     if (!liveMode || !isPlayingQueue || !bargeInEnabled || !analyser) {
       clearInterval(bargeTimer);
       return;
     }
+    // 650ms grace period after playback begins to avoid speaker-onset echo self-interrupts
+    if (Date.now() - startedAt < 650) return;
     analyser.getByteTimeDomainData(buf);
     let sum = 0;
     for (let i = 0; i < buf.length; i++) {
@@ -1837,9 +1840,9 @@ function startBargeInMonitor() {
       sum += v * v;
     }
     const rms = Math.sqrt(sum / buf.length);
-    if (rms > Math.max(.065, Math.min(.14, ambientRms * 5.5))) {
+    if (rms > Math.max(.11, Math.min(.20, ambientRms * 7.5))) {
       bargeLoudFrames++;
-      if (bargeLoudFrames >= 4) {
+      if (bargeLoudFrames >= 6) {
         clearInterval(bargeTimer);
         interruptAndListen();
       }
@@ -1934,7 +1937,7 @@ async function drainAudioQueue() {
       interruptBtn.style.display = "none";
       if (streamFinished) {
         isBusy = false;
-        if (liveMode) beginListeningTurn();
+        if (liveMode) setTimeout(beginListeningTurn, 250);
         else setState("", "উত্তর শেষ — আবার কথা বলতে লাইভ বাটনে ক্লিক করো");
       }
     }
@@ -1948,6 +1951,7 @@ async function consumeNdjsonStream(response, botBubbleEl, epoch) {
   let leftover = "";
   let firstChunkLogged = false;
   let assembledText = "";
+  let playedAnyAudio = false;
   const STREAM_IDLE_MS = 25000;
 
   try {
@@ -1987,6 +1991,7 @@ async function consumeNdjsonStream(response, botBubbleEl, epoch) {
             botBubbleEl.textContent = "✦ Edge Assistant · " + assembledText;
           }
           if (ev.audio_base64) {
+            playedAnyAudio = true;
             enqueueAudioBase64(ev.audio_base64);
           }
         } else if (ev.type === "done") {
@@ -2016,9 +2021,19 @@ async function consumeNdjsonStream(response, botBubbleEl, epoch) {
       streamFinished = true;
       lastActivityMs = Date.now();
       if (!isPlayingQueue) interruptBtn.style.display = "none";
+      // If server returned text without any audio chunks (e.g., TTS hiccup), speak via browser SpeechSynthesis so reply is NEVER silent!
+      if (!playedAnyAudio && assembledText && !document.getElementById("textOnly").checked && "speechSynthesis" in window) {
+        try {
+          window.speechSynthesis.cancel();
+          const utt = new SpeechSynthesisUtterance(assembledText.slice(0, 450));
+          utt.lang = "bn-BD";
+          utt.rate = 1.05;
+          window.speechSynthesis.speak(utt);
+        } catch (e) {}
+      }
       if (!isPlayingQueue && audioQueue.length === 0) {
         isBusy = false;
-        if (liveMode) beginListeningTurn();
+        if (liveMode) setTimeout(beginListeningTurn, 250);
         else setState("", "উত্তর শেষ — আবার কথা বলতে ক্লিক করো");
       }
     }
@@ -2202,7 +2217,7 @@ function beginListeningTurn() {
       if (mediaRecorder && mediaRecorder.state === "recording") mediaRecorder.stop();
       return;
     }
-    const gate = Math.max(0.009, Math.min(0.055, noiseFloor * 2.6));
+    const gate = Math.max(0.008, Math.min(0.032, noiseFloor * 2.4));
     if (!speechDetected && rms < gate) ambientRms = noiseFloor = 0.88*noiseFloor + 0.12*rms;
     if (rms > (speechDetected ? gate*0.72 : gate)) {
       loudFrames++;
@@ -3399,7 +3414,18 @@ async function startGeminiLiveCall() {
         silentGain.gain.value = 0;
         proc.onaudioprocess = (ev) => {
           if (!geminiLiveActive || !geminiLiveWs || geminiLiveWs.readyState !== 1) return;
-          const pcm16 = downsampleTo16kInt16(ev.inputBuffer.getChannelData(0), liveCaptureCtx.sampleRate);
+          const samples = ev.inputBuffer.getChannelData(0);
+          const pcm16 = downsampleTo16kInt16(samples, liveCaptureCtx.sampleRate);
+          // Echo-guard: while AI is actively speaking through speaker, suppress low/mid echo so it NEVER interrupts itself mid-sentence!
+          if (liveAudioNodes.length > 0) {
+            let sumSq = 0;
+            for (let i = 0; i < samples.length; i++) sumSq += samples[i] * samples[i];
+            const rms = Math.sqrt(sumSq / samples.length);
+            if (rms < 0.09) {
+              geminiLiveWs.send(new Int16Array(pcm16.length).buffer);
+              return;
+            }
+          }
           geminiLiveWs.send(pcm16.buffer);
         };
         source.connect(proc);

@@ -315,6 +315,11 @@ class MultiProviderFailoverEngine:
                             resp = _HTTP_SESSION.post(url, headers=headers, json=body, timeout=timeout)
                 except Exception:
                     pass
+            # If Groq hits 429 on 70b model, immediately retry on Groq's fast 8b bucket before giving up!
+            if resp.status_code == 429 and spec.id == "groq" and "8b" not in active_model.lower():
+                active_model = "llama-3.1-8b-instant"
+                body["model"] = active_model
+                resp = _HTTP_SESSION.post(url, headers=headers, json=body, timeout=timeout)
             # If a model rejects tool calling or payload size (400/413), retry cleanly without tools
             if resp.status_code in (400, 413) and "tools" in body:
                 body.pop("tools", None)
@@ -357,4 +362,8 @@ class MultiProviderFailoverEngine:
             content = str(msg.get("content") or "").strip()
             if content:
                 return content[:3500]
+            # If model returned empty content with tools enabled, retry once cleanly without tools so reply is NEVER silent
+            if allow_tools:
+                active_tools = []
+                continue
         return ""
