@@ -45,8 +45,8 @@ class FacebookAutoPoller:
             resp = requests.get(
                 f"https://graph.facebook.com/v21.0/{page_id}/feed",
                 params={
-                    "fields": "id,comments.order(reverse_chronological).limit(10){id,message,from,created_time}",
-                    "limit": 5,
+                    "fields": "id,comments.order(reverse_chronological).limit(50){id,message,from,created_time}",
+                    "limit": 25,
                     "access_token": token,
                 },
                 timeout=12,
@@ -92,8 +92,8 @@ class FacebookAutoPoller:
                 f"https://graph.facebook.com/v21.0/{page_id}/conversations",
                 params={
                     "platform": "messenger",
-                    "fields": "id,messages.limit(3){id,message,from,created_time}",
-                    "limit": 10,
+                    "fields": "id,messages.limit(10){id,message,from,created_time}",
+                    "limit": 50,
                     "access_token": token,
                 },
                 timeout=12,

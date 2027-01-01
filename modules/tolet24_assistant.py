@@ -184,70 +184,100 @@ class ToLet24Client:
         tenant_type: str = "",
         furnishing: str = "",
         amenities: str = "",
-        limit: int = 20,
+        limit: int = 100,
         page: int = 1,
+        fetch_all: bool = False,
     ) -> dict[str, Any]:
-        """GET <BASE_URL>/api/v1/listings/search"""
-        safe_limit = max(1, min(int(limit), 50))
-        safe_page = max(1, int(page))
-        params: dict[str, Any] = {
-            "limit": safe_limit,
-            "page": safe_page,
-            "env": self.env,
-        }
+        """GET <BASE_URL>/api/v1/listings/search — supports full pagination with no artificial read cap."""
+        target_limit = 0 if fetch_all or int(limit) <= 0 else int(limit)
+        per_page = 100 if target_limit == 0 else min(target_limit, 100)
+        start_page = max(1, int(page))
+
+        base_params: dict[str, Any] = {"env": self.env, "limit": per_page}
         if area.strip():
-            params["area"] = area.strip()
+            base_params["area"] = area.strip()
         if q.strip():
-            params["q"] = q.strip()
+            base_params["q"] = q.strip()
         if min_rent is not None:
-            params["min_rent"] = int(min_rent)
+            base_params["min_rent"] = int(min_rent)
         if max_rent is not None:
-            params["max_rent"] = int(max_rent)
+            base_params["max_rent"] = int(max_rent)
         if bedroom is not None:
-            params["bedroom"] = int(bedroom)
+            base_params["bedroom"] = int(bedroom)
         if gender.strip():
-            params["gender"] = gender.strip().lower()
+            base_params["gender"] = gender.strip().lower()
         if tenant_type.strip():
-            params["tenant_type"] = tenant_type.strip().lower()
+            base_params["tenant_type"] = tenant_type.strip().lower()
         if furnishing.strip():
-            params["furnishing"] = furnishing.strip()
+            base_params["furnishing"] = furnishing.strip()
         if amenities.strip():
-            params["amenities"] = amenities.strip()
+            base_params["amenities"] = amenities.strip()
 
         url = self.search_url or f"{self.base_url}/api/v1/listings/search"
+        all_listings: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        total: int | None = None
+        cur_page = start_page
+        max_pages = 50 if fetch_all or target_limit == 0 else max(1, (target_limit + per_page - 1) // per_page + 1)
+
         try:
-            resp = requests.get(url, params=params, headers=self._headers(), timeout=self.timeout)
-            resp.raise_for_status()
-            payload = resp.json()
-            raw_items = (
-                payload.get("listings")
-                or payload.get("data")
-                or payload.get("results")
-                or (payload if isinstance(payload, list) else [])
-            )
-            listings = [_sanitize_listing(item, self.env) for item in raw_items[:safe_limit] if isinstance(item, dict)]
-            total = (
-                payload.get("total")
-                or payload.get("total_count")
-                or payload.get("count")
-                or ((payload.get("meta") or {}).get("total") if isinstance(payload, dict) else None)
-                or len(listings)
-            ) if isinstance(payload, dict) else len(listings)
+            for _ in range(max_pages):
+                params = {**base_params, "page": cur_page}
+                resp = requests.get(url, params=params, headers=self._headers(), timeout=self.timeout)
+                resp.raise_for_status()
+                payload = resp.json()
+                raw_items = (
+                    payload.get("listings")
+                    or payload.get("data")
+                    or payload.get("results")
+                    or (payload if isinstance(payload, list) else [])
+                )
+                if isinstance(payload, dict) and total is None:
+                    raw_total = (
+                        payload.get("total")
+                        or payload.get("total_count")
+                        or ((payload.get("meta") or {}).get("total"))
+                    )
+                    if isinstance(raw_total, int):
+                        total = raw_total
+                if not raw_items:
+                    break
+                added_this_page = 0
+                for item in raw_items:
+                    if not isinstance(item, dict):
+                        continue
+                    clean = _sanitize_listing(item, self.env)
+                    uid = str(clean.get("id") or clean.get("url") or len(all_listings))
+                    if uid in seen_ids:
+                        continue
+                    seen_ids.add(uid)
+                    all_listings.append(clean)
+                    added_this_page += 1
+                    if target_limit and len(all_listings) >= target_limit:
+                        break
+                if target_limit and len(all_listings) >= target_limit:
+                    break
+                if added_this_page == 0 or (total is not None and len(all_listings) >= total):
+                    break
+                if not fetch_all and target_limit <= per_page:
+                    break
+                cur_page += 1
+
             return {
-                "count": len(listings),
-                "total": total,
-                "page": safe_page,
-                "limit": safe_limit,
-                "listings": listings,
+                "count": len(all_listings),
+                "total": total if total is not None else len(all_listings),
+                "page": start_page,
+                "pages_fetched": cur_page - start_page + 1,
+                "listings": all_listings,
                 "env": self.env,
                 "source": url,
             }
         except Exception as exc:
             logger.warning("ToLet24 searchListings failed (%s): %s", url, exc)
             return {
-                "count": 0,
-                "total": 0,
-                "listings": [],
+                "count": len(all_listings),
+                "total": total or len(all_listings),
+                "listings": all_listings,
                 "env": self.env,
                 "source": url,
                 "error": str(exc)[:180],
@@ -362,8 +392,7 @@ class ToLet24FacebookAssistant:
             return {"should_reply": False, "reply_text": "", "tools_called": []}
 
         tools_called: list[str] = []
-        default_limit = 3 if interaction_type == "comment" else 10
-        max_limit = 5 if interaction_type == "comment" else 20
+        default_limit = 50
 
         def searchListings(
             area: str = "",
@@ -377,9 +406,10 @@ class ToLet24FacebookAssistant:
             amenities: str = "",
             limit: int = default_limit,
             page: int = 1,
+            fetch_all: bool = False,
         ) -> dict[str, Any]:
-            """Search live ToLet24 rental listings by area (Bangla/English/Banglish), q, rent range, bedroom, gender (any|male|female), tenant_type (family|bachelor|sublet), furnishing, or amenities."""
-            tools_called.append(f"searchListings(area={area!r}, max_rent={max_rent!r}, limit={limit}, page={page})")
+            """Search live ToLet24 rental listings by area (Bangla/English/Banglish), q, rent range, bedroom, gender (any|male|female), tenant_type (family|bachelor|sublet), furnishing, or amenities with no read limit."""
+            tools_called.append(f"searchListings(area={area!r}, max_rent={max_rent!r}, limit={limit}, page={page}, fetch_all={fetch_all})")
             return self._tolet.search_listings(
                 area=area,
                 q=q,
@@ -390,8 +420,9 @@ class ToLet24FacebookAssistant:
                 tenant_type=tenant_type,
                 furnishing=furnishing,
                 amenities=amenities,
-                limit=min(limit, max_limit),
+                limit=limit,
                 page=page,
+                fetch_all=fetch_all,
             )
 
         def getListingById(listing_id: str) -> dict[str, Any]:
