@@ -6,7 +6,8 @@ from modules import access
 
 PUBLIC = {"/", "/health", "/voice/health", "/webhook", "/webhook/whatsapp",
           "/manifest.webmanifest", "/sw.js", "/auth/login", "/auth/youtube/callback",
-          "/pwa/icon-192.png", "/pwa/icon-512.png", "/pwa/apple-touch-icon.png"}
+          "/pwa/icon-192.png", "/pwa/icon-512.png", "/pwa/apple-touch-icon.png",
+          "/privacy", "/terms", "/data-deletion"}
 
 def _render_login_html() -> str:
     needs_2fa = access.totp_enabled()

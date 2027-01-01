@@ -7,6 +7,12 @@ from typing import Any
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse
+from modules.legal_pages import (
+    render_data_deletion,
+    render_privacy_policy,
+    render_terms_and_conditions,
+)
 
 from api.fb_webhook import receive_webhook, verify_webhook
 from api.voice_api import (
@@ -210,3 +216,18 @@ app.add_api_route("/sw.js", pwa_service_worker, methods=["GET"])
 app.add_api_route("/pwa/{icon_name}", pwa_icon, methods=["GET"])
 app.add_api_route("/voice/audio/{filename}", serve_voice_audio, methods=["GET"])
 app.add_api_websocket_route("/voice/live/ws", voice_live_ws)
+
+
+@app.get("/privacy", response_class=HTMLResponse)
+def privacy_policy_page() -> HTMLResponse:
+    return HTMLResponse(render_privacy_policy())
+
+
+@app.get("/terms", response_class=HTMLResponse)
+def terms_page() -> HTMLResponse:
+    return HTMLResponse(render_terms_and_conditions())
+
+
+@app.get("/data-deletion", response_class=HTMLResponse)
+def data_deletion_page() -> HTMLResponse:
+    return HTMLResponse(render_data_deletion())
