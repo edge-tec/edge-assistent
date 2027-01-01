@@ -184,11 +184,15 @@ class ToLet24Client:
         tenant_type: str = "",
         furnishing: str = "",
         amenities: str = "",
-        limit: int = 5,
+        limit: int = 20,
+        page: int = 1,
     ) -> dict[str, Any]:
         """GET <BASE_URL>/api/v1/listings/search"""
+        safe_limit = max(1, min(int(limit), 50))
+        safe_page = max(1, int(page))
         params: dict[str, Any] = {
-            "limit": max(1, min(int(limit), 5)),
+            "limit": safe_limit,
+            "page": safe_page,
             "env": self.env,
         }
         if area.strip():
@@ -221,9 +225,19 @@ class ToLet24Client:
                 or payload.get("results")
                 or (payload if isinstance(payload, list) else [])
             )
-            listings = [_sanitize_listing(item, self.env) for item in raw_items[: params["limit"]] if isinstance(item, dict)]
+            listings = [_sanitize_listing(item, self.env) for item in raw_items[:safe_limit] if isinstance(item, dict)]
+            total = (
+                payload.get("total")
+                or payload.get("total_count")
+                or payload.get("count")
+                or ((payload.get("meta") or {}).get("total") if isinstance(payload, dict) else None)
+                or len(listings)
+            ) if isinstance(payload, dict) else len(listings)
             return {
                 "count": len(listings),
+                "total": total,
+                "page": safe_page,
+                "limit": safe_limit,
                 "listings": listings,
                 "env": self.env,
                 "source": url,
@@ -232,6 +246,7 @@ class ToLet24Client:
             logger.warning("ToLet24 searchListings failed (%s): %s", url, exc)
             return {
                 "count": 0,
+                "total": 0,
                 "listings": [],
                 "env": self.env,
                 "source": url,
@@ -347,7 +362,8 @@ class ToLet24FacebookAssistant:
             return {"should_reply": False, "reply_text": "", "tools_called": []}
 
         tools_called: list[str] = []
-        default_limit = 3 if interaction_type == "comment" else 5
+        default_limit = 3 if interaction_type == "comment" else 10
+        max_limit = 5 if interaction_type == "comment" else 20
 
         def searchListings(
             area: str = "",
@@ -360,9 +376,10 @@ class ToLet24FacebookAssistant:
             furnishing: str = "",
             amenities: str = "",
             limit: int = default_limit,
+            page: int = 1,
         ) -> dict[str, Any]:
             """Search live ToLet24 rental listings by area (Bangla/English/Banglish), q, rent range, bedroom, gender (any|male|female), tenant_type (family|bachelor|sublet), furnishing, or amenities."""
-            tools_called.append(f"searchListings(area={area!r}, max_rent={max_rent!r})")
+            tools_called.append(f"searchListings(area={area!r}, max_rent={max_rent!r}, limit={limit}, page={page})")
             return self._tolet.search_listings(
                 area=area,
                 q=q,
@@ -373,7 +390,8 @@ class ToLet24FacebookAssistant:
                 tenant_type=tenant_type,
                 furnishing=furnishing,
                 amenities=amenities,
-                limit=min(limit, default_limit),
+                limit=min(limit, max_limit),
+                page=page,
             )
 
         def getListingById(listing_id: str) -> dict[str, Any]:

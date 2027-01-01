@@ -778,10 +778,12 @@ class VoiceToolRegistry:
         tenant_type: str = "",
         gender: str = "",
         q: str = "",
+        limit: int = 20,
+        page: int = 1,
     ) -> dict[str, Any]:
-        """Search live rental listings on ToLet24 (https://tolet24.com) in real time with strict privacy and zero hallucination."""
+        """Search live rental listings on ToLet24 (https://tolet24.com) in real time (supports up to 50 results per page + pagination, zero PII)."""
         from modules.tolet24_assistant import ToLet24Client
-        self.triggered_actions.append(f"search_tolet24_listings(area={area!r})")
+        self.triggered_actions.append(f"search_tolet24_listings(area={area!r}, limit={limit}, page={page})")
         client = ToLet24Client(
             base_url=self.settings.tolet24_api_base,
             api_key=self.settings.tolet24_api_key,
@@ -796,7 +798,8 @@ class VoiceToolRegistry:
             bedroom=bedroom,
             gender=gender,
             tenant_type=tenant_type,
-            limit=5,
+            limit=limit,
+            page=page,
         )
 
     def get_tolet24_site_knowledge(self, topic: str = "") -> dict[str, Any]:
