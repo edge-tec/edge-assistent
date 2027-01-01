@@ -1,0 +1,84 @@
+"""One worker per project DB. OS releases the lock on process exit."""
+import logging
+import os
+import threading
+import time
+from config.settings import Settings, setup_logging, live_settings
+from modules.operations import Ops
+from modules.assistant_state import AssistantState
+from modules.proactive_engine import ProactiveEngine
+
+
+def monitor(ops):
+    while True:
+        try:
+            ops.state("heartbeat",time.time())
+        except Exception:
+            logging.exception("Worker heartbeat failed")
+        time.sleep(5)
+
+
+def deliveries(ops):
+    while True:
+        try:
+            if not ops.process_one(ops.execute,delivery=True):
+                time.sleep(2)
+        except Exception:
+            logging.exception("Calendar worker failed")
+            time.sleep(5)
+
+
+def watch_videos(ops):
+    from modules.youtube_research import VideoResearch
+    from modules.keyword_seo import KeywordSEO
+    from modules.competitor_analysis import Growth
+    while True:
+        try:
+            current = live_settings()
+            if current.db_path.resolve() == ops.path.resolve() and current.youtube_api_key:
+                VideoResearch(current).poll()
+                Growth(current).poll()
+                KeywordSEO(current).poll()
+        except Exception as exc:
+            logging.warning("YouTube tracking unavailable (%s)",type(exc).__name__)
+        time.sleep(300)
+
+
+def main():
+    cfg = Settings()
+    setup_logging(cfg)
+    ops = Ops(cfg)
+    with open(str(ops.path)+".worker.lock","a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(lock.fileno(),msvcrt.LK_NBLCK,1)
+        else:
+            import fcntl
+            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        ops.recover()
+        threading.Thread(target=monitor,args=(ops,),daemon=True).start()
+        threading.Thread(target=deliveries,args=(ops,),daemon=True).start()
+        threading.Thread(target=watch_videos,args=(ops,),daemon=True).start()
+        next_check = 0
+        while True:
+            if time.monotonic() >= next_check:
+                try:
+                    AssistantState(ops.path).purge_expired()
+                    ops.daily_backup()
+                except Exception as exc:
+                    ops.state("backup_error", type(exc).__name__)
+                    logging.exception("Backup failed")
+                try:
+                    current = live_settings()
+                    if current.db_path.resolve() != ops.path.resolve():
+                        raise RuntimeError("Database path changed. Restart worker.")
+                    ProactiveEngine(current).run_cycle()
+                except Exception:
+                    logging.exception("Proactive alert cycle failed")
+                next_check = time.monotonic()+300
+            if not ops.process_one(ops.execute,delivery=False):
+                time.sleep(2)
+
+
+if __name__ == "__main__":
+    main()

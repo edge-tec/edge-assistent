@@ -1,0 +1,15 @@
+[Unit]
+Description=Facebook Meta Webhook Server (FastAPI + Uvicorn)
+After=network.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/opt/ai-growth-engine
+EnvironmentFile=/opt/ai-growth-engine/.env
+ExecStart=/opt/ai-growth-engine/.venv/bin/uvicorn api.fb_webhook:app --host 127.0.0.1 --port 8000 --workers 2
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,149 @@
+"""Offline checks. No credentials or live provider traffic required."""
+import json
+import tempfile
+import unittest
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import requests
+from tests.support import app
+from config.settings import Settings
+from modules import gemini_limits as limits
+from modules.integration_status import integration_status, _probe
+from modules.meter import measured
+from modules.youtube_connect import inspect_youtube_connection
+
+
+def reply(code, data, headers=None):
+    return SimpleNamespace(status_code=code, headers=headers or {}, text=json.dumps(data),json=lambda:data)
+
+
+class IntegrationTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.cfg = Settings(db_path=root/"test.db", gemini_model="test-model", gemini_api_key="fake-secret",
+            youtube_api_key="yt-secret", youtube_channel_id="channel", youtube_token_file=root/"token",
+            youtube_client_secrets_file=root/"secrets", pixabay_api_key="pix-secret", pexels_api_key="",
+            fb_page_access_token="", fb_page_id="", telegram_bot_token="",telegram_chat_id="",
+            whatsapp_phone_number_id="",whatsapp_access_token="",ig_business_account_id="")
+        self.cfg.db_path.touch()
+        def start(context):
+            self.addCleanup(context.stop)
+            return context.start()
+        start(patch("modules.gemini_limits.Settings",return_value=self.cfg))
+        start(patch.dict(limits._limits,clear=True))
+        start(patch("modules.meter.Ops"))
+        self.post = start(patch("modules.integration_status.requests.post"))
+        self.get = start(patch("modules.integration_status.requests.get"))
+
+    def test_config_is_not_live(self):
+        status = integration_status(self.cfg)
+        self.assertFalse(status["connected"])
+        self.assertEqual(status["states"]["gemini_ai"],"unverified")
+        self.assertIn("pexels",status["missing"])
+        self.get.assert_not_called()
+        self.post.assert_not_called()
+
+    def test_checked_cached_and_invalidated(self):
+        self.post.return_value = reply(200,{"candidates":[{"content":{"parts":[{"text":"OK"}]}}]})
+        self.get.side_effect = lambda url,**kw: reply(200,{"hits":[]} if "pixabay" in url else {"items":[{"id":"channel"}]})
+        status = integration_status(self.cfg,live=True)
+        for name in ("gemini_ai","pixabay","stock_media","youtube_data","youtube"):
+            self.assertTrue(status["details"][name])
+        self.assertFalse(status["details"]["youtube_oauth"])
+        self.assertNotIn("secret", json.dumps(status))
+        self.assertNotIn(b"fake-secret", self.cfg.db_path.read_bytes())
+        self.assertEqual(status,integration_status(self.cfg,live=True))
+        self.post.assert_called_once()
+        self.assertFalse(integration_status(replace(self.cfg,gemini_api_key="changed"))["connected"])
+        with patch("modules.integration_status.time.time",return_value=status["checked_at"]+61):
+            self.assertFalse(integration_status(self.cfg)["connected"])
+
+    def test_failed_probes(self):
+        self.post.return_value = reply(403,{"error":"secret"})
+        self.get.side_effect = requests.Timeout("secret")
+        status = integration_status(self.cfg,live=True)
+        self.assertEqual(status["states"]["gemini_ai"],"access_denied")
+        self.assertEqual(status["states"]["pixabay"],"timeout")
+        self.assertFalse(status["connected"])
+        self.assertNotIn("secret",json.dumps(status))
+        self.get.side_effect = None
+        self.get.return_value = reply(200,{"items":[{"id":"wrong"}]})
+        self.assertNotEqual(_probe("youtube_data",("key","channel")),"connected")
+        self.get.return_value = reply(401,{})
+        self.assertEqual(_probe("youtube_oauth",('{"token":"expired"}',"channel")),"access_denied")
+
+    def test_oauth_never_inferred_from_file_or_public_preview(self):
+        self.cfg.youtube_token_file.write_text('{"token":"expired"}')
+        self.assertFalse(inspect_youtube_connection(self.cfg,False)["oauth_connected"])
+        with patch("modules.youtube_connect.resolve_youtube_channel",return_value={
+            "source":"public_rss","channel_id":"channel","recent_videos":[]}):
+            status=inspect_youtube_connection(self.cfg,True)
+            self.assertFalse(status["oauth_connected"])
+            self.assertFalse(status["read_only_connected"])
+
+    def test_rate_limit_shared_with_diagnostics(self):
+        self.post.return_value = reply(429,{},{"Retry-After":"92"})
+        self.get.return_value = reply(403,{})
+        status=integration_status(self.cfg,True)
+        self.assertEqual(status["states"]["gemini_ai"],"rate_limited")
+        self.assertGreaterEqual(status["gemini_retry_seconds"],91)
+        limits._limits.clear()  # emulate a fresh worker using the same DB
+        call=Mock()
+        with self.assertRaises(limits.RateLimited):
+            measured(call,_key="fake-secret",model="test-model")
+        call.assert_not_called()
+        self.assertEqual(limits.remaining("other","test-model"),0)
+        self.assertEqual(limits.remaining("fake-secret","other"),0)
+
+    def test_stream_retry_info(self):
+        def generate_content_stream(**kwargs):
+            exc = RuntimeError("RESOURCE_EXHAUSTED")
+            exc.details={"error":{"details":[{"retryDelay":"14.5s"}]}}
+            yield SimpleNamespace(text="partial")
+            raise exc
+        with self.assertRaises(limits.RateLimited):
+            list(measured(generate_content_stream,_key="stream",model="test"))
+        self.assertEqual(limits.remaining("stream","test"),15)
+
+    def test_backoff_then_recovery(self):
+        with patch("modules.gemini_limits.time.time",return_value=1000) as clock:
+            call=Mock(side_effect=[RuntimeError("429"), RuntimeError("429"), "ok"])
+            for delay in (30,60):
+                with self.assertRaises(limits.RateLimited):
+                    measured(call,_key="k",model="test")
+                self.assertEqual(limits.remaining("k","test"),delay)
+                clock.return_value += delay
+            self.assertEqual(measured(call,_key="k",model="test"),"ok")
+
+    def test_live_api_route(self):
+        from fastapi.testclient import TestClient
+        self.get.return_value=reply(401,{})
+        self.post.return_value=reply(401,{})
+        with patch("api.voice_api._live_settings",return_value=self.cfg), patch("modules.access.local_request",return_value=True):
+            res=TestClient(app).get("/integrations/status?live=true")
+            self.assertEqual(res.status_code,200)
+            self.assertEqual(res.json()["states"]["gemini_ai"],"access_denied")
+
+    def test_model_fallback_skips_limited_primary(self):
+        from modules.gemini_client import GeminiBrain
+        from pydantic import BaseModel
+        class Result(BaseModel):
+            answer: str
+        calls = []
+        def generate_content(model, **kwargs):
+            calls.append(model)
+            if model == "primary":
+                raise RuntimeError("429 RESOURCE_EXHAUSTED")
+            return SimpleNamespace(text='{"answer":"OK"}')
+        with patch("modules.gemini_client.genai.Client") as factory:
+            factory.return_value.models.generate_content = generate_content
+            brain = GeminiBrain("fake", model="primary")
+            for _ in range(2):
+                self.assertEqual(brain.generate_structured("test", Result).answer, "OK")
+        self.assertEqual(calls.count("primary"),1)
+        self.assertEqual(len(calls),3)

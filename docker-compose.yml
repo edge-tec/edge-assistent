@@ -1,0 +1,24 @@
+services:
+  edge-growth-engine:
+    build: .
+    container_name: edge-growth-engine
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - APP_MODE=all
+      - APP_HOST=0.0.0.0
+      - DASHBOARD_PORT=8501
+      - API_PORT=8008
+    ports:
+      - "127.0.0.1:8501:8501"
+      - "127.0.0.1:8008:8008"
+    volumes:
+      - ./database:/app/database
+      - ./output:/app/output
+      - ./voices:/app/voices
+      - ./assets:/app/assets
+      - ./logs:/app/logs
+      - ./credentials:/app/credentials
+      - ./drafts:/app/drafts
+      - ./.env:/app/.env

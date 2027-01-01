@@ -1,0 +1,89 @@
+"""Persistent SQLite Long-Term Memory for Edge Assistant (Business Profile, Photo Studio & Personal Facts)."""
+
+from __future__ import annotations
+
+import sqlite3
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Iterator
+
+
+class AssistantMemoryStore:
+    """Stores permanent business, photo studio, and personal facts inside video_brain.db."""
+
+    def __init__(self, db_path: Path | str = "database/video_brain.db") -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.initialize()
+
+    @contextmanager
+    def connect(self) -> Iterator[sqlite3.Connection]:
+        conn = sqlite3.connect(str(self.db_path), timeout=30.0)
+        conn.row_factory = sqlite3.Row
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def initialize(self) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS assistant_memory (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    category TEXT NOT NULL DEFAULT 'business', -- 'photo_studio' | 'business' | 'personal' | 'decision'
+                    fact_key TEXT NOT NULL UNIQUE,
+                    fact_value TEXT NOT NULL,
+                    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+                );
+                """
+            )
+
+    def remember(self, category: str, fact_key: str, fact_value: str) -> dict[str, Any]:
+        """Insert or update a permanent fact in Long-Term Memory."""
+        cat = (category or "business").strip().lower()
+        key = fact_key.strip()
+        val = fact_value.strip()
+        if not key or not val:
+            raise ValueError("fact_key and fact_value are required.")
+
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO assistant_memory (category, fact_key, fact_value, updated_at)
+                VALUES (?, ?, ?, datetime('now'))
+                ON CONFLICT(fact_key) DO UPDATE SET
+                    category = excluded.category,
+                    fact_value = excluded.fact_value,
+                    updated_at = datetime('now')
+                """,
+                (cat, key, val),
+            )
+            row = conn.execute("SELECT * FROM assistant_memory WHERE fact_key = ?", (key,)).fetchone()
+            return dict(row) if row else {"category": cat, "fact_key": key, "fact_value": val}
+
+    def list_facts(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM assistant_memory ORDER BY updated_at DESC, id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def delete_fact(self, fact_id: int) -> None:
+        with self.connect() as conn:
+            conn.execute("DELETE FROM assistant_memory WHERE id = ?", (fact_id,))
+
+    def render_for_prompt(self, limit: int = 30) -> str:
+        """Format all saved long-term memory facts for instant injection into Edge Assistant prompts."""
+        facts = self.list_facts(limit=limit)
+        if not facts:
+            return ""
+        lines = ["BOSS'S SAVED LONG-TERM BUSINESS & PERSONAL MEMORY (always remember & use naturally):"]
+        for f in facts:
+            lines.append(f"- [{f['category']}] {f['fact_key']}: {f['fact_value']}")
+        return "\n".join(lines)

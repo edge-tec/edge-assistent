@@ -1,0 +1,15 @@
+[Unit]
+Description=Autonomous AI Growth Engine — Job and Backup Worker
+After=network.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/opt/ai-growth-engine
+EnvironmentFile=/opt/ai-growth-engine/.env
+ExecStart=/opt/ai-growth-engine/.venv/bin/python worker.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

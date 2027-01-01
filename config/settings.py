@@ -1,0 +1,152 @@
+"""Centralized environment settings and rotating file logging setup."""
+
+from __future__ import annotations
+
+import logging
+import os
+from dataclasses import dataclass, field
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+load_dotenv()
+
+
+def _as_bool(value: str | None, default: bool = False) -> bool:
+    if value is None:
+        return default
+    return value.strip().lower() in ("1", "true", "yes", "on")
+
+
+@dataclass
+class Settings:
+    """Application settings loaded from environment variables / .env."""
+
+    # Execution & Storage (100% Live Real-Time by default)
+    dry_run: bool = field(default_factory=lambda: _as_bool(os.getenv("DRY_RUN"), default=False))
+    log_level: str = field(default_factory=lambda: os.getenv("LOG_LEVEL", "INFO").upper())
+    log_file: Path = field(default_factory=lambda: Path(os.getenv("LOG_FILE", "logs/app.log")))
+    db_path: Path = field(default_factory=lambda: Path(os.getenv("DB_PATH", "database/video_brain.db")))
+    output_dir: Path = field(default_factory=lambda: Path(os.getenv("OUTPUT_DIR", "output")))
+    # Media & Visual Quality Settings
+    bgm_path: Path | None = field(
+        default_factory=lambda: Path(os.getenv("BGM_PATH")) if os.getenv("BGM_PATH", "").strip() else None
+    )
+    watermark_path: Path | None = field(
+        default_factory=lambda: Path(os.getenv("WATERMARK_PATH")) if os.getenv("WATERMARK_PATH", "").strip() else None
+    )
+    subtitle_style: str = field(default_factory=lambda: os.getenv("SUBTITLE_STYLE", "viral").strip().lower())
+    subtitle_position: str = field(default_factory=lambda: os.getenv("SUBTITLE_POSITION", "bottom").strip().lower())
+    subtitle_highlight_color: str = field(
+        default_factory=lambda: os.getenv("SUBTITLE_HIGHLIGHT_COLOR", "yellow").strip().lower()
+    )
+    footage_only: bool = field(default_factory=lambda: _as_bool(os.getenv("FOOTAGE_ONLY"), default=False))
+    transition: str = field(default_factory=lambda: os.getenv("VIDEO_TRANSITION", "auto").strip().lower())
+    video_profile: str = "auto"
+    video_skill: str | None = None  # None inherits the saved default, empty explicitly disables it.
+    ai_visuals_mode: str = field(default_factory=lambda: os.getenv("AI_VISUALS_MODE", "fallback").strip().lower())
+    use_cloned_voice: bool = field(default_factory=lambda: _as_bool(os.getenv("USE_CLONED_VOICE"), default=True))
+    voices_dir: Path = field(default_factory=lambda: Path(os.getenv("VOICES_DIR", "voices")))
+
+    # Channel Identity
+    channel_niche: str = field(
+        default_factory=lambda: os.getenv("CHANNEL_NICHE", "AI, Tech Automation & Documentary")
+    )
+    content_language: str = field(default_factory=lambda: os.getenv("CONTENT_LANGUAGE", "English"))
+    trend_region: str = field(default_factory=lambda: os.getenv("TREND_REGION", "US").upper())
+    tts_voice: str = field(default_factory=lambda: os.getenv("TTS_VOICE", "en-US-AndrewNeural"))
+
+    # Gemini AI Brain
+    gemini_api_key: str = field(default_factory=lambda: os.getenv("GEMINI_API_KEY", "").strip())
+    gemini_model: str = field(default_factory=lambda: os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip())
+
+    voice_fallback_url: str = field(default_factory=lambda: os.getenv("VOICE_FALLBACK_URL", "").strip())
+    voice_fallback_model: str = field(default_factory=lambda: os.getenv("VOICE_FALLBACK_MODEL", "").strip())
+    voice_fallback_key: str = field(default_factory=lambda: os.getenv("VOICE_FALLBACK_KEY", "").strip())
+    voice_fallback_stt: str = field(default_factory=lambda: os.getenv("VOICE_FALLBACK_STT", "").strip())
+
+    # Stock Footage APIs
+    pexels_api_key: str = field(default_factory=lambda: os.getenv("PEXELS_API_KEY", "").strip())
+    pixabay_api_key: str = field(default_factory=lambda: os.getenv("PIXABAY_API_KEY", "").strip())
+
+    # YouTube APIs
+    youtube_api_key: str = field(default_factory=lambda: os.getenv("YOUTUBE_API_KEY", "").strip())
+    youtube_channel_id: str = field(default_factory=lambda: os.getenv("YOUTUBE_CHANNEL_ID", "").strip())
+    youtube_client_secrets_file: Path = field(
+        default_factory=lambda: Path(
+            os.getenv("YOUTUBE_CLIENT_SECRETS_FILE", "credentials/youtube_client_secrets.json")
+        )
+    )
+    youtube_token_file: Path = field(
+        default_factory=lambda: Path(os.getenv("YOUTUBE_TOKEN_FILE", "credentials/youtube_token.json"))
+    )
+
+    # Meta Graph API (Facebook Page, Instagram Business & Webhooks)
+    fb_page_id: str = field(default_factory=lambda: os.getenv("FB_PAGE_ID", "").strip())
+    fb_page_access_token: str = field(default_factory=lambda: os.getenv("FB_PAGE_ACCESS_TOKEN", "").strip())
+    ig_business_account_id: str = field(default_factory=lambda: os.getenv("IG_BUSINESS_ACCOUNT_ID", "").strip())
+    meta_webhook_verify_token: str = field(
+        default_factory=lambda: os.getenv("META_WEBHOOK_VERIFY_TOKEN", "change_me_verify_token").strip()
+    )
+    meta_app_secret: str = field(default_factory=lambda: os.getenv("META_APP_SECRET", "").strip())
+
+    # TikTok Content Posting API v2
+    tiktok_access_token: str = field(default_factory=lambda: os.getenv("TIKTOK_ACCESS_TOKEN", "").strip())
+
+    # WhatsApp Business Cloud API (Meta Graph API v21.0)
+    whatsapp_phone_number_id: str = field(default_factory=lambda: os.getenv("WHATSAPP_PHONE_NUMBER_ID", "").strip())
+    whatsapp_access_token: str = field(default_factory=lambda: os.getenv("WHATSAPP_ACCESS_TOKEN", "").strip())
+    whatsapp_verify_token: str = field(
+        default_factory=lambda: os.getenv("WHATSAPP_VERIFY_TOKEN", "edge_whatsapp_verify").strip()
+    )
+
+    # Telegram & Public Base URL (for Instagram Reels HTTPS media hosting on Hostvra)
+    telegram_bot_token: str = field(default_factory=lambda: os.getenv("TELEGRAM_BOT_TOKEN", "").strip())
+    telegram_chat_id: str = field(default_factory=lambda: os.getenv("TELEGRAM_CHAT_ID", "").strip())
+    public_base_url: str = field(default_factory=lambda: os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/"))
+
+    # Anti-Spam Reply Delays
+    reply_delay_min_sec: int = field(default_factory=lambda: int(os.getenv("REPLY_DELAY_MIN_SEC", "30")))
+    reply_delay_max_sec: int = field(default_factory=lambda: int(os.getenv("REPLY_DELAY_MAX_SEC", "60")))
+
+    def ensure_dirs(self) -> None:
+        self.log_file.parent.mkdir(parents=True, exist_ok=True)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+
+
+def live_settings() -> Settings:
+    """Read changes saved in the project dashboard for each new API request."""
+    load_dotenv(Path(__file__).resolve().parents[1] / ".env", override=True)
+    return Settings()
+
+
+def setup_logging(settings: Settings | None = None) -> logging.Logger:
+    """Configure root logging with rotating file handler (logs/app.log) and console output."""
+    cfg = settings or Settings()
+    cfg.ensure_dirs()
+
+    root = logging.getLogger()
+    if root.handlers:
+        return root
+
+    level = getattr(logging, cfg.log_level, logging.INFO)
+    root.setLevel(level)
+
+    fmt = logging.Formatter("%(asctime)s | %(levelname)-8s | %(name)s | %(message)s")
+
+    file_handler = RotatingFileHandler(
+        cfg.log_file,
+        maxBytes=5 * 1024 * 1024,  # 5 MB per file
+        backupCount=5,
+        encoding="utf-8",
+    )
+    file_handler.setFormatter(fmt)
+
+    stream_handler = logging.StreamHandler()
+    stream_handler.setFormatter(fmt)
+
+    root.addHandler(file_handler)
+    root.addHandler(stream_handler)
+    return root

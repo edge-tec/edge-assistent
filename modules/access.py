@@ -1,0 +1,156 @@
+"""Single administrator, TOTP replay prevention and revocable opaque tokens."""
+import base64
+import getpass
+import hashlib
+import hmac
+import os
+import secrets
+import sqlite3
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from cryptography.hazmat.primitives.hashes import SHA1
+from cryptography.hazmat.primitives.twofactor.totp import TOTP
+
+AUTH_PATH = Path(__file__).resolve().parents[1] / "credentials" / "admin.db"
+
+
+def local_skip_auth() -> bool:
+    flag = os.getenv("LOCAL_SKIP_AUTH", "").strip().lower() in ("1", "true", "yes")
+    host = os.getenv("APP_HOST", "127.0.0.1").strip().lower()
+    return flag and host in ("127.0.0.1", "localhost", "::1")
+
+
+def local_request(client_host, headers) -> bool:
+    """Limit development access to direct loopback traffic."""
+    local = {"localhost", "127.0.0.1", "::1"}
+    if not local_skip_auth() or client_host not in local:
+        return False
+    fields = {k.lower(): v for k, v in headers.items()}
+    if any(k.startswith("x-forwarded-") or k in ("forwarded", "x-real-ip") for k in fields):
+        return False
+    try:
+        host = urlsplit("//" + fields.get("host", ""))
+        origin = urlsplit(fields["origin"]) if "origin" in fields else host
+        return host.hostname in local and origin.hostname in local and not host.username
+    except ValueError:
+        return False
+
+
+@contextmanager
+def store():
+    AUTH_PATH.parent.mkdir(mode=0o700, exist_ok=True, parents=True)
+    if not AUTH_PATH.exists():
+        AUTH_PATH.touch(mode=0o600, exist_ok=True)
+    db = sqlite3.connect(AUTH_PATH, timeout=10)
+    try:
+        with db:
+            db.execute("CREATE TABLE IF NOT EXISTS admin(id INTEGER PRIMARY KEY CHECK(id=1), salt BLOB, digest BLOB, seed BLOB, last_step INTEGER, failures INTEGER, blocked REAL)")
+            db.execute("CREATE TABLE IF NOT EXISTS tokens(digest BLOB PRIMARY KEY, scope TEXT, expires REAL)")
+            yield db
+    finally:
+        db.close()
+
+
+def configured():
+    with store() as db:
+        return bool(db.execute("SELECT 1 FROM admin").fetchone())
+
+
+def derive(password, salt):
+    return hashlib.scrypt(password.encode(), salt=salt, n=2**17, r=8, p=1, maxmem=256*1024**2)
+
+
+def otp(seed, step):
+    return TOTP(seed, 6, SHA1(), 30).generate(step * 30).decode()
+
+
+def enroll(password, seed, code, reset=False):
+    step = int(time.time()) // 30
+    if len(password) < 12 or len(password) > 256 or not code.isascii() or not hmac.compare_digest(otp(seed, step), code):
+        raise ValueError("Use 12–256 characters and the current six-digit code.")
+    salt = secrets.token_bytes(16)
+    digest = derive(password, salt)
+    with store() as db:
+        if reset:
+            db.execute("DELETE FROM admin")
+            db.execute("DELETE FROM tokens")
+        db.execute("INSERT INTO admin VALUES(1,?,?,?,?,0,0)", (salt, digest, seed, step))
+
+
+def fingerprint(value):
+    return hashlib.sha256(value.encode()).digest()
+
+
+def issue(db, scope, seconds):
+    token = secrets.token_urlsafe(32)
+    db.execute("DELETE FROM tokens WHERE expires <= ?", (time.time(),))
+    db.execute("INSERT INTO tokens VALUES(?,?,?)", (fingerprint(token), scope, time.time()+seconds))
+    return token
+
+
+def login(password, code):
+    if not (1 <= len(password) <= 256 and len(code) == 6 and code.isascii() and code.isdigit()):
+        return None
+    with store() as db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT salt,digest,seed,last_step,failures,blocked FROM admin").fetchone()
+        now = time.time()
+        if not row or row[5] > now:
+            return None
+        salt, digest, seed, last, failures, _ = row
+        step = int(now) // 30
+        valid = next((i for i in (step,step-1,step+1) if i > last and hmac.compare_digest(otp(seed,i),code)), None)
+        if hmac.compare_digest(derive(password,salt),digest) and valid is not None:
+            db.execute("UPDATE admin SET failures=0,blocked=0,last_step=?", (valid,))
+            return issue(db, "admin", 8*3600)
+        failures += 1
+        db.execute("UPDATE admin SET failures=?,blocked=?", (failures % 5, now+300 if failures >= 5 else 0))
+        return None
+
+
+def allowed(token, scope="admin"):
+    if not token or len(token) > 128:
+        return False
+    with store() as db:
+        return bool(db.execute("SELECT 1 FROM tokens WHERE digest=? AND scope=? AND expires>?",
+                               (fingerprint(token),scope,time.time())).fetchone())
+
+
+def revoke(token):
+    with store() as db:
+        db.execute("DELETE FROM tokens WHERE digest=?", (fingerprint(token),))
+
+
+def media_grant(path):
+    with store() as db:
+        return issue(db, "media:"+path, 3600)
+
+
+def main():
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("command", choices=["setup","reset","revoke-all"])
+    command = parser.parse_args().command
+    if command == "revoke-all":
+        with store() as db:
+            db.execute("DELETE FROM tokens")
+        return
+    if configured() and command == "setup":
+        raise SystemExit("Already enrolled. Use reset for account recovery.")
+    if command == "reset" and input("Replace admin and revoke every session? Type RESET: ") != "RESET":
+        return
+    password = getpass.getpass("New admin password (12–256 characters): ")
+    if password != getpass.getpass("Repeat password: "):
+        raise SystemExit("Passwords differ.")
+    seed = os.urandom(20)
+    print("Add this secret to your authenticator (time-based, SHA1, 6 digits, 30s):")
+    print(base64.b32encode(seed).decode())
+    enroll(password,seed,input("Current 6-digit code: ").strip(),command=="reset")
+    print("Admin enrolled. Sign in with the next code.")
+
+
+if __name__ == "__main__":
+    main()

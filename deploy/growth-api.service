@@ -1,0 +1,15 @@
+[Unit]
+Description=Autonomous AI Growth Engine — FastAPI Meta Webhooks Server
+After=network.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/opt/ai-growth-engine
+EnvironmentFile=/opt/ai-growth-engine/.env
+ExecStart=/opt/ai-growth-engine/.venv/bin/uvicorn api.server:app --host 127.0.0.1 --port 8008 --workers 2
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

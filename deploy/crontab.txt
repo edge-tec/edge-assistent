@@ -1,0 +1,20 @@
+# Autonomous Self-Learning AI Video & Growth Engine — Ubuntu VPS Crontab
+# Install via: crontab -e
+
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+PROJECT_DIR=/opt/ai-growth-engine
+
+# 1. Daily Short Form Video (08:00 AM): Analytics -> Feedback Loop -> Topic Hunt -> Render -> Publish
+0 8 * * * cd $PROJECT_DIR && /usr/bin/flock -n /tmp/growth_daily.lock $PROJECT_DIR/.venv/bin/python $PROJECT_DIR/main_pipeline.py --mode daily --format short >> $PROJECT_DIR/logs/cron_daily.log 2>&1
+
+# 2. Weekly Long Form Video (Sundays at 10:00 AM)
+0 10 * * 0 cd $PROJECT_DIR && /usr/bin/flock -n /tmp/growth_long.lock $PROJECT_DIR/.venv/bin/python $PROJECT_DIR/main_pipeline.py --mode daily --format long >> $PROJECT_DIR/logs/cron_long.log 2>&1
+
+# 3. Poll YouTube Comments & Mine Viewer Suggestions (Every 10 minutes)
+*/10 * * * * cd $PROJECT_DIR && /usr/bin/flock -n /tmp/yt_poller.lock $PROJECT_DIR/.venv/bin/python $PROJECT_DIR/modules/yt_comment_poller.py >> $PROJECT_DIR/logs/yt_poller.log 2>&1
+
+# 4. Pull 24h-72h Analytics Snapshots & Run Self-Correction Feedback Loop (Every 6 hours)
+0 */6 * * * cd $PROJECT_DIR && /usr/bin/flock -n /tmp/growth_analytics.lock $PROJECT_DIR/.venv/bin/python $PROJECT_DIR/main_pipeline.py --mode analytics >> $PROJECT_DIR/logs/cron_analytics.log 2>&1
+
+# 5. Weekly Executive Analytics Report (PDF + Bangla Voice Note -> Telegram) every Friday at 9:00 PM
+0 21 * * 5 cd $PROJECT_DIR && /usr/bin/flock -n /tmp/growth_weekly.lock $PROJECT_DIR/.venv/bin/python $PROJECT_DIR/scripts/send_weekly_report.py >> $PROJECT_DIR/logs/cron_weekly.log 2>&1
