@@ -3107,10 +3107,19 @@ if (stopBtn) {
 
 
 def _resolve_voice_api_base() -> str:
-    """Resolve browser-reachable FastAPI base URL (localhost:8008 locally, or VOICE_API_URL on Hostvra)."""
+    """Resolve browser-reachable FastAPI base URL (auto-detects public domain via Host header, or localhost:8008 locally)."""
     configured = os.getenv("VOICE_API_URL", "").strip().rstrip("/")
     if configured:
         return configured
+    try:
+        headers = {k.lower(): v for k, v in st.context.headers.items()}
+        host = (headers.get("x-forwarded-host") or headers.get("host") or "").split(",")[0].strip()
+        hostname = host.split(":")[0].strip().lower()
+        if hostname and hostname not in ("localhost", "127.0.0.1", "::1"):
+            proto = headers.get("x-forwarded-proto", "https").split(",")[0].strip().lower() or "https"
+            return f"{proto}://{host}"
+    except Exception:
+        pass
     api_port = os.getenv("API_PORT", "8008").strip()
     return f"http://localhost:{api_port}"
 

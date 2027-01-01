@@ -89,12 +89,10 @@ from api.assistant_controls import router as assistant_router
 for route in assistant_router.routes:
     app.add_api_route(route.path,route.endpoint,methods=list(route.methods))
 
+_cors_origins = [url.strip() for url in os.getenv("CORS_ORIGINS", "").split(",") if url.strip()]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        f"http://{host}:{os.getenv('DASHBOARD_PORT', os.getenv('PORT', '8501'))}"
-        for host in ("localhost", "127.0.0.1")
-    ] + [url.strip() for url in os.getenv("CORS_ORIGINS", "").split(",") if url.strip()],
+    allow_origins=_cors_origins if _cors_origins else ["*"],
     allow_methods=["*"],
     allow_headers=["*"],
 )
