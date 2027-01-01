@@ -371,6 +371,8 @@ if active_page == "skills":
 
 if active_page == "studio":
     from ui.skill_studio import studio_selector
+    from ui.studio_tools import recovery, exports, quality, ai_cover, reset_fields
+    recovery(settings)
     skill_key = studio_selector(settings)
     st.subheader(":material/movie: Live Autonomous Video Studio")
     st.caption(
@@ -386,17 +388,22 @@ if active_page == "studio":
         key="studio_topic", placeholder="যেমন: পাইথন অটোমেশনের ৫টি দারুণ ট্রিক",
     )
 
+    if skill_key=="@auto" and custom_topic.strip():
+        from modules.video_skills import selected
+        match = selected(replace(settings,video_skill=skill_key),custom_topic)
+        st.caption("Auto · "+(match.name if match else "Standard"))
+    exports(settings)
     profile = st.radio("Target format", ["short","reels","long"], horizontal=True,
         format_func=lambda f: {"short":"Shorts · 9:16 · 45–60s", "reels":"Reels · 9:16 · 20–35s",
                                "long":"Long · 16:9 · 4–6 min"}[f])
     studio_fmt = "long" if profile == "long" else "short"
-    transition = st.selectbox("Scene transition", ["auto","cut","dissolve","fade"],
+    transition = st.selectbox("Scene transition", ["auto","cut","dissolve","fade"],key="studio_transition",
         format_func=lambda value: {"auto":"Auto · cuts for vertical, dissolve for horizontal",
                                    "cut":"Straight cut","dissolve":"Soft dissolve","fade":"Fade through black"}[value])
-    footage_only = st.checkbox("Video footage only · pause if a shot is unavailable",value=settings.footage_only)
+    footage_only = st.checkbox("Video footage only · pause if a shot is unavailable",value=settings.footage_only,key="studio_footage_only")
     st.caption("These are editing and timing targets. Publishing destinations use your existing account settings.")
     render_only = st.checkbox("Render locally for Video Calendar · skip publishing", value=settings.dry_run, disabled=settings.dry_run)
-    studio_language = st.selectbox("Script & voice language", list(dict.fromkeys([settings.content_language, "Bangla", "English"])))
+    studio_language = st.selectbox("Script & voice language", list(dict.fromkeys([settings.content_language, "Bangla", "English"])),key="studio_language")
     studio_settings = replace(settings,content_language=studio_language,video_skill=skill_key,dry_run=settings.dry_run or render_only,
                               video_profile=profile,transition=transition,footage_only=footage_only)
     def pause_studio(exc, selected_profile):
@@ -424,6 +431,7 @@ if active_page == "studio":
                     draft = ScriptGenerator(studio_settings, db, brain).generate(topic=chosen, video_format=studio_fmt)
                     st.session_state.pop("studio_resume",None)
                     st.session_state["studio_draft_profile"] = profile
+                    reset_fields()
                     st.session_state["studio_draft_script"] = draft
                     st.session_state["ms_ed_title"] = draft.title
                     st.session_state["ms_ed_desc"] = draft.description
@@ -481,6 +489,9 @@ if active_page == "studio":
                 vq = q1.text_input("Visual Query (English)", value=sc.visual_query, key=f"ms_vq_{idx}")
                 fq = q2.text_input("Fallback Query (English)", value=sc.fallback_query, key=f"ms_fq_{idx}")
                 art = st.text_input("Art direction", value=sc.art_direction, key=f"ms_art_{idx}")
+                if len(n_txt.strip())<5 or min(len(vq.strip()),len(fq.strip()))<2:
+                    st.warning("বক্তব্য অন্তত ৫ অক্ষর ও সার্চ শব্দ অন্তত ২ অক্ষর দিন।")
+                    continue
                 ed_scenes.append(
                     ScriptScene(
                         scene_number=sc.scene_number,
@@ -491,9 +502,14 @@ if active_page == "studio":
                         fallback_query=fq.strip() or sc.fallback_query,
                     )
                 )
+        valid = len(ed_scenes)==len(draft_obj.scenes) and len(ed_title.strip())>=5 and len(ed_desc.strip())>=15
+        if valid:
+            quality(studio_settings,ed_title,ed_scenes,draft_profile)
+        else:
+            st.warning("সব দৃশ্য সম্পূর্ণ করুন। শিরোনাম অন্তত ৫ ও বিবরণ অন্তত ১৫ অক্ষর হওয়া প্রয়োজন।")
         eb1, eb2 = st.columns([2, 1])
         with eb1:
-            if st.button("Resume locally" if resume else "Render locally" if render_only else "Render & Publish Edited Script", icon=":material/movie_creation:", type="primary", width="stretch"):
+            if st.button("Resume locally" if resume else "Render locally" if render_only else "Render & Publish Edited Script", icon=":material/movie_creation:", type="primary", width="stretch",disabled=not valid):
                 edited = GeneratedScript(
                     title=ed_title.strip() or draft_obj.title,
                     viral_titles=draft_obj.viral_titles,
@@ -517,6 +533,9 @@ if active_page == "studio":
                     except MissingVisuals as exc:
                         pause_studio(exc,draft_profile)
                         st.rerun()
+                    except Exception as exc:
+                        st.error(f"রেন্ডার সম্পন্ন হয়নি · {type(exc).__name__}। অসমাপ্ত রেন্ডার তালিকা দেখুন।")
+                        st.stop()
                     st.session_state.pop("studio_resume",None)
                     st.session_state["studio_last_summary"] = summary
                     st.session_state.pop("studio_draft_script", None)
@@ -578,6 +597,7 @@ if active_page == "studio":
                                 st.error("Thumbnail generation failed or rate-limited.")
                     if st.session_state.get("studio_last_thumb"):
                         st.image(st.session_state["studio_last_thumb"], width="stretch")
+                        ai_cover(settings,last_sum["video_path"],st.session_state["studio_last_thumb"])
                         st.download_button(
                             "⬇️ Download Thumbnail PNG",
                             data=st.session_state["studio_last_thumb"],
@@ -1038,7 +1058,9 @@ if active_page == "settings":
             m_idx = model_opts.index(settings.gemini_model) if settings.gemini_model in model_opts else 0
             f_gemini_model = st.selectbox("Gemini Model", options=model_opts, index=m_idx)
             f_niche = st.text_input("Channel / Page Niche", value=settings.channel_niche)
-            f_use_clone = st.checkbox("Auto-use Saved Cloned Voice in All Videos", value=settings.use_cloned_voice)
+            f_use_clone = st.checkbox("Auto-use Saved Cloned Voice in All Videos", value=settings.use_cloned_voice and bool(default_clone), disabled=not default_clone)
+            if not default_clone:
+                st.caption("ক্লোন প্রোফাইল সেভ করার পরে এই অপশনটি চালু করা যাবে।")
         with s2:
             lang_opts = ["Bangla", "English"]
             l_idx = lang_opts.index(settings.content_language) if settings.content_language in lang_opts else 0
@@ -1124,6 +1146,28 @@ if active_page == "settings":
             f_meta_verify = st.text_input("Meta Webhook Verify Token", value=settings.meta_webhook_verify_token)
             f_meta_secret = st.text_input("Meta App Secret (Optional)", value=settings.meta_app_secret, type="password")
 
+        st.markdown("##### ToLet24 Facebook Page Assistant (Real-Time Rental Search & Grounded Replies)")
+        t1, t2 = st.columns(2)
+        with t1:
+            f_t24_enabled = st.checkbox(
+                "Enable Official ToLet24 Facebook Page Assistant (DMs & Comments)",
+                value=settings.tolet24_fb_assistant,
+                help="চালু থাকলে Facebook Page-এর সব DM ও কমেন্টে ToLet24 API (searchListings ও getSiteKnowledge) দিয়ে রিয়েল-টাইম উত্তর দেবে।",
+            )
+            f_t24_base = st.text_input("ToLet24 Site / API Base URL", value=settings.tolet24_api_base, placeholder="https://tolet24.com")
+            f_t24_key = st.text_input("ToLet24 API Key (Optional)", value=settings.tolet24_api_key, type="password")
+        with t2:
+            f_t24_search = st.text_input(
+                "ToLet24 searchListings API URL (Optional Override)",
+                value=settings.tolet24_search_url,
+                placeholder="https://tolet24.com/api/listings/search",
+            )
+            f_t24_know = st.text_input(
+                "ToLet24 getSiteKnowledge API URL (Optional Override)",
+                value=settings.tolet24_knowledge_url,
+                placeholder="https://tolet24.com/api/knowledge",
+            )
+
         st.divider()
         st.markdown("#### 4. Instagram Reels, TikTok & WhatsApp Business Cloud API")
         s_ig, s_wa = st.columns(2)
@@ -1156,14 +1200,17 @@ if active_page == "settings":
         fallback_model = st.text_input("Fallback chat model",value=settings.voice_fallback_model)
         fallback_key = st.text_input("Fallback API key",value=settings.voice_fallback_key,type="password")
         fallback_stt = st.text_input("Optional audio transcription model",value=settings.voice_fallback_stt)
-        dry_mode = st.checkbox("Dry run — skip external publishing and replies", value=settings.dry_run)
+        ready = settings.live_ready()
+        if not ready:
+            st.warning("লাইভ প্রকাশ বন্ধ। অ্যাডমিন লগইন ও Edge Assistant-এর কণ্ঠ সুরক্ষা সেটআপ করুন।")
+        dry_mode = st.checkbox("Dry run — skip external publishing and replies", value=settings.dry_run, disabled=not ready)
         if st.form_submit_button("Save All Settings", icon=":material/save:", type="primary", width="stretch"):
             updates: dict[str, str] = {
                 "VOICE_FALLBACK_URL": fallback_url,
                 "VOICE_FALLBACK_MODEL": fallback_model,
                 "VOICE_FALLBACK_KEY": fallback_key,
                 "VOICE_FALLBACK_STT": fallback_stt,
-                "DRY_RUN": str(dry_mode).lower(),
+                "DRY_RUN": str(dry_mode or not ready).lower(),
                 "GEMINI_API_KEY": f_gemini_key,
                 "GEMINI_MODEL": f_gemini_model,
                 "CHANNEL_NICHE": f_niche,
@@ -1171,7 +1218,7 @@ if active_page == "settings":
                 "TREND_REGION": f_region,
                 "TTS_VOICE": f_tts_voice,
                 "BANGLA_TTS_VOICE": f_tts_voice,
-                "USE_CLONED_VOICE": "true" if f_use_clone else "false",
+                "USE_CLONED_VOICE": "true" if f_use_clone and default_clone else "false",
                 "PIXABAY_API_KEY": f_pixabay,
                 "PEXELS_API_KEY": f_pexels,
                 "UNSPLASH_ACCESS_KEY": f_unsplash,
@@ -1186,6 +1233,11 @@ if active_page == "settings":
                 "YOUTUBE_CHANNEL_ID": f_yt_ch,
                 "FB_PAGE_ID": f_fb_page,
                 "FB_PAGE_ACCESS_TOKEN": f_fb_token,
+                "TOLET24_FB_ASSISTANT": "true" if f_t24_enabled else "false",
+                "TOLET24_API_BASE": f_t24_base.strip().rstrip("/"),
+                "TOLET24_SEARCH_URL": f_t24_search.strip(),
+                "TOLET24_KNOWLEDGE_URL": f_t24_know.strip(),
+                "TOLET24_API_KEY": f_t24_key.strip(),
                 "IG_BUSINESS_ACCOUNT_ID": f_ig_id,
                 "TIKTOK_ACCESS_TOKEN": f_tt_token,
                 "PUBLIC_BASE_URL": f_pub_url.rstrip("/"),

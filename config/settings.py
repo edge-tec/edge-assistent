@@ -23,8 +23,8 @@ def _as_bool(value: str | None, default: bool = False) -> bool:
 class Settings:
     """Application settings loaded from environment variables / .env."""
 
-    # Execution & Storage (100% Live Real-Time by default)
-    dry_run: bool = field(default_factory=lambda: _as_bool(os.getenv("DRY_RUN"), default=False))
+    # Explicit overrides are used for isolated tests and local-only render jobs.
+    dry_run: bool | None = None
     log_level: str = field(default_factory=lambda: os.getenv("LOG_LEVEL", "INFO").upper())
     log_file: Path = field(default_factory=lambda: Path(os.getenv("LOG_FILE", "logs/app.log")))
     db_path: Path = field(default_factory=lambda: Path(os.getenv("DB_PATH", "database/video_brain.db")))
@@ -46,7 +46,7 @@ class Settings:
     video_profile: str = "auto"
     video_skill: str | None = None  # None inherits the saved default, empty explicitly disables it.
     ai_visuals_mode: str = field(default_factory=lambda: os.getenv("AI_VISUALS_MODE", "fallback").strip().lower())
-    use_cloned_voice: bool = field(default_factory=lambda: _as_bool(os.getenv("USE_CLONED_VOICE"), default=True))
+    use_cloned_voice: bool = field(default_factory=lambda: _as_bool(os.getenv("USE_CLONED_VOICE"), default=False))
     voices_dir: Path = field(default_factory=lambda: Path(os.getenv("VOICES_DIR", "voices")))
 
     # Channel Identity
@@ -99,6 +99,17 @@ class Settings:
     )
     meta_app_secret: str = field(default_factory=lambda: os.getenv("META_APP_SECRET", "").strip())
 
+    # Official ToLet24 Facebook Page Assistant (Real-Time Rental Search & Grounded Replies)
+    tolet24_fb_assistant: bool = field(
+        default_factory=lambda: _as_bool(os.getenv("TOLET24_FB_ASSISTANT"), default=True)
+    )
+    tolet24_api_base: str = field(
+        default_factory=lambda: os.getenv("TOLET24_API_BASE", "https://tolet24.com").strip().rstrip("/")
+    )
+    tolet24_search_url: str = field(default_factory=lambda: os.getenv("TOLET24_SEARCH_URL", "").strip())
+    tolet24_knowledge_url: str = field(default_factory=lambda: os.getenv("TOLET24_KNOWLEDGE_URL", "").strip())
+    tolet24_api_key: str = field(default_factory=lambda: os.getenv("TOLET24_API_KEY", "").strip())
+
     # TikTok Content Posting API v2
     tiktok_access_token: str = field(default_factory=lambda: os.getenv("TIKTOK_ACCESS_TOKEN", "").strip())
 
@@ -117,6 +128,23 @@ class Settings:
     # Anti-Spam Reply Delays
     reply_delay_min_sec: int = field(default_factory=lambda: int(os.getenv("REPLY_DELAY_MIN_SEC", "30")))
     reply_delay_max_sec: int = field(default_factory=lambda: int(os.getenv("REPLY_DELAY_MAX_SEC", "60")))
+
+    def __post_init__(self):
+        if self.dry_run is None:
+            requested = os.getenv("DRY_RUN", "true").strip().lower() in ("0", "no", "false", "off")
+            self.dry_run = not (requested and self.live_ready())
+        if self.use_cloned_voice:
+            import json
+            try:
+                profiles = json.loads((self.voices_dir / "profiles.json").read_text(encoding="utf-8"))
+                self.use_cloned_voice = any(isinstance(p, dict) and str(p.get("voice_id") or "").strip()
+                                            for p in profiles) if isinstance(profiles, list) else False
+            except (OSError, ValueError):
+                self.use_cloned_voice = False
+
+    def live_ready(self):
+        from modules import access, owner_voice
+        return (not access.local_skip_auth() and owner_voice.ready(self) and access.configured())
 
     def ensure_dirs(self) -> None:
         self.log_file.parent.mkdir(parents=True, exist_ok=True)

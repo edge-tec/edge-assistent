@@ -15,7 +15,8 @@ from fastapi.responses import PlainTextResponse
 
 from config.settings import Settings, setup_logging, live_settings
 from database.community_db import CommunityDB
-from modules.ai_responder import AIResponder
+from modules.ai_responder import AIResponder, AIResponseResult
+from modules.tolet24_assistant import ToLet24FacebookAssistant
 
 settings = Settings()
 setup_logging(settings)
@@ -94,17 +95,39 @@ def process_facebook_event(
         logger.info("Duplicate FB %s ignored (%s).", interaction_type, external_id)
         return {"status": "skipped", "reason": "already_replied"}
 
-    active_responder = responder or AIResponder(
-        api_key=active_cfg.gemini_api_key,
-        model=active_cfg.gemini_model,
-        niche=active_cfg.channel_niche,
-    )
-    analysis = active_responder.analyze(
-        user_text=user_text,
-        platform="facebook",
-        interaction_type=interaction_type,
-        author=author,
-    )
+    if responder is None and active_cfg.tolet24_fb_assistant:
+        t24 = ToLet24FacebookAssistant(
+            api_key=active_cfg.gemini_api_key,
+            model=active_cfg.gemini_model,
+            base_url=active_cfg.tolet24_api_base,
+            search_url=active_cfg.tolet24_search_url,
+            knowledge_url=active_cfg.tolet24_knowledge_url,
+            tolet24_api_key=active_cfg.tolet24_api_key,
+        )
+        t24_res = t24.reply(
+            user_text=user_text,
+            interaction_type=interaction_type,
+            author=author,
+        )
+        analysis = AIResponseResult(
+            should_reply=bool(t24_res.get("should_reply")),
+            reply_text=str(t24_res.get("reply_text") or ""),
+            is_good_suggestion=False,
+            extracted_topic="",
+            priority_score=1,
+        )
+    else:
+        active_responder = responder or AIResponder(
+            api_key=active_cfg.gemini_api_key,
+            model=active_cfg.gemini_model,
+            niche=active_cfg.channel_niche,
+        )
+        analysis = active_responder.analyze(
+            user_text=user_text,
+            platform="facebook",
+            interaction_type=interaction_type,
+            author=author,
+        )
 
     suggestion_id: int | None = None
     if analysis.is_good_suggestion and analysis.priority_score >= 6 and analysis.extracted_topic.strip():
