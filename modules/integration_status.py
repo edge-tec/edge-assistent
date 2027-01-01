@@ -21,6 +21,7 @@ SERVICES = {
     "pixabay": ("Pixabay · video search","Pexels"),
     "pexels": ("Pexels · video list","Pixabay"),
     "facebook_page": ("Facebook · page","Page identity only"),
+    "tolet24_api": ("ToLet24 · Edge API v1","searchListings · knowledge · areas"),
     "instagram": ("Instagram · account","Account identity only"),
     "whatsapp": ("WhatsApp · phone","Phone identity only"),
     "telegram": ("Telegram · chat","Chat lookup only"),
@@ -58,6 +59,7 @@ def credentials(cfg):
         "pixabay": (cfg.pixabay_api_key,),
         "pexels": (cfg.pexels_api_key,),
         "facebook_page": (cfg.fb_page_access_token, cfg.fb_page_id),
+        "tolet24_api": (cfg.tolet24_api_key, cfg.tolet24_api_base) if cfg.tolet24_fb_assistant else ("", ""),
         "instagram": (cfg.fb_page_access_token, cfg.ig_business_account_id),
         "whatsapp": (cfg.whatsapp_access_token or cfg.fb_page_access_token, cfg.whatsapp_phone_number_id),
         "telegram": (cfg.telegram_bot_token, cfg.telegram_chat_id),
@@ -115,6 +117,12 @@ def _probe(name, values, path=None):
                                     headers={"Authorization":key}, **options)
         elif name == "telegram":
             response = requests.get(f"https://api.telegram.org/bot{key}/getChat", params={"chat_id":target}, **options)
+        elif name == "tolet24_api":
+            response = requests.get(
+                f"{target.rstrip('/')}/api/v1/areas",
+                headers={"X-API-Key": key, "Accept": "application/json"},
+                **options,
+            )
         elif name in ("facebook_page","instagram","whatsapp"):
             response = requests.get("https://graph.facebook.com/v21.0/"+quote(target,safe=""),
                                     params={"fields":"id"}, headers={"Authorization":"Bearer "+key}, **options)
@@ -131,6 +139,10 @@ def _probe(name, values, path=None):
         if response.status_code != 200:
             return "unverified"
         data = response.json()
+        if name == "tolet24_api":
+            if isinstance(data, list) or (isinstance(data, dict) and "error" not in data):
+                return "connected"
+            return "unverified"
         if not isinstance(data, dict) or "error" in data:
             return "access_denied" if isinstance(data, dict) and (data.get("error") or {}).get("code") in (401, 403, 190) else "unverified"
         if name == "gemini_ai":
