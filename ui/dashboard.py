@@ -1063,6 +1063,18 @@ if active_page == "settings":
         with s3:
             f_pixabay = st.text_input("Pixabay API Key", value=settings.pixabay_api_key, type="password")
             f_pexels = st.text_input("Pexels API Key (Optional)", value=settings.pexels_api_key, type="password")
+            f_unsplash = st.text_input(
+                "Unsplash Access Key (Free HD Photos + Ken Burns)",
+                value=settings.unsplash_access_key,
+                type="password",
+                help="unsplash.com/developers থেকে ফ্রি Access Key নিন — অটো Ken Burns ভিডিও ক্লিপ তৈরি হবে।",
+            )
+            f_freesound = st.text_input(
+                "Freesound API Key (Free BGM & SFX)",
+                value=settings.freesound_api_key,
+                type="password",
+                help="freesound.org/apiv2/ থেকে ফ্রি API Key নিন — লোকাল BGM না থাকলে অটো ফ্রি ব্যাকগ্রাউন্ড মিউজিক নামাবে।",
+            )
             f_sub_style = st.selectbox(
                 "Subtitle Style",
                 options=["viral", "classic"],
@@ -1079,6 +1091,16 @@ if active_page == "settings":
         with s4:
             bgm_upload = st.file_uploader("Upload Background Music (MP3/WAV)", type=["mp3", "wav", "m4a"])
             wm_upload = st.file_uploader("Upload Channel Logo / Watermark (PNG/JPG)", type=["png", "jpg", "jpeg", "webp"])
+            f_enable_wikimedia = st.checkbox(
+                "Enable Wikimedia Commons (Free, No API Key)",
+                value=settings.enable_wikimedia_commons,
+                help="ডকুমেন্টারি, নিউজ ও শিক্ষামূলক ভিডিওর জন্য ফ্রি পাবলিক-ডোমেইন ছবি।",
+            )
+            f_enable_openverse = st.checkbox(
+                "Enable Openverse CC Media (Free, No API Key)",
+                value=settings.enable_openverse,
+                help="Creative Commons ফ্রি HD ছবি ও অডিও ব্যাকআপ।",
+            )
             f_sub_pos = st.selectbox("Subtitle Position", options=["bottom", "center"], index=0 if settings.subtitle_position == "bottom" else 1)
             f_sub_color = st.selectbox(
                 "Active Word Highlight Color",
@@ -1152,6 +1174,10 @@ if active_page == "settings":
                 "USE_CLONED_VOICE": "true" if f_use_clone else "false",
                 "PIXABAY_API_KEY": f_pixabay,
                 "PEXELS_API_KEY": f_pexels,
+                "UNSPLASH_ACCESS_KEY": f_unsplash,
+                "FREESOUND_API_KEY": f_freesound,
+                "ENABLE_WIKIMEDIA_COMMONS": "true" if f_enable_wikimedia else "false",
+                "ENABLE_OPENVERSE": "true" if f_enable_openverse else "false",
                 "SUBTITLE_STYLE": f_sub_style,
                 "SUBTITLE_POSITION": f_sub_pos,
                 "SUBTITLE_HIGHLIGHT_COLOR": f_sub_color,

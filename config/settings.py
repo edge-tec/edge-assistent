@@ -66,9 +66,17 @@ class Settings:
     voice_fallback_key: str = field(default_factory=lambda: os.getenv("VOICE_FALLBACK_KEY", "").strip())
     voice_fallback_stt: str = field(default_factory=lambda: os.getenv("VOICE_FALLBACK_STT", "").strip())
 
-    # Stock Footage APIs
+    # Stock Footage & Free Media APIs
     pexels_api_key: str = field(default_factory=lambda: os.getenv("PEXELS_API_KEY", "").strip())
     pixabay_api_key: str = field(default_factory=lambda: os.getenv("PIXABAY_API_KEY", "").strip())
+    unsplash_access_key: str = field(default_factory=lambda: os.getenv("UNSPLASH_ACCESS_KEY", "").strip())
+    freesound_api_key: str = field(default_factory=lambda: os.getenv("FREESOUND_API_KEY", "").strip())
+    enable_wikimedia_commons: bool = field(
+        default_factory=lambda: _as_bool(os.getenv("ENABLE_WIKIMEDIA_COMMONS"), default=True)
+    )
+    enable_openverse: bool = field(
+        default_factory=lambda: _as_bool(os.getenv("ENABLE_OPENVERSE"), default=True)
+    )
 
     # YouTube APIs
     youtube_api_key: str = field(default_factory=lambda: os.getenv("YOUTUBE_API_KEY", "").strip())

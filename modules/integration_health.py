@@ -327,12 +327,99 @@ class IntegrationHealthEngine:
             "checked_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         }
 
+    def _probe_unsplash(self) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        key = self.settings.unsplash_access_key
+        chain = "Unsplash HD Photos → Ken Burns Motion"
+        if not key:
+            return self._row("unsplash", "Unsplash HD Photos API", "missing", 0, "UNSPLASH_ACCESS_KEY কনফিগার করা নেই", chain)
+        try:
+            r = requests.get(
+                "https://api.unsplash.com/search/photos",
+                headers={"Authorization": f"Client-ID {key}"},
+                params={"query": "nature", "per_page": 1},
+                timeout=8,
+            )
+            ms = int((time.perf_counter() - t0) * 1000)
+            if r.status_code == 200:
+                return self._row("unsplash", "Unsplash HD Photos API", "connected", ms, "লাইভ যাচাই সফল · Ken Burns Ready", chain)
+            if r.status_code == 429:
+                return self._row("unsplash", "Unsplash HD Photos API", "rate_limited", ms, "অনুরোধের সীমা পূর্ণ (HTTP 429)", chain)
+            return self._row("unsplash", "Unsplash HD Photos API", "access_denied", ms, f"HTTP {r.status_code}", chain)
+        except Exception as exc:
+            return self._row("unsplash", "Unsplash HD Photos API", "unverified", int((time.perf_counter() - t0) * 1000), str(exc)[:100], chain)
+
+    def _probe_wikimedia(self) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        chain = "Wikimedia Commons (Keyless Public-Domain Photos)"
+        if not self.settings.enable_wikimedia_commons:
+            return self._row("wikimedia", "Wikimedia Commons API", "missing", 0, "সেটিংসে বন্ধ করা আছে", chain)
+        try:
+            r = requests.get(
+                "https://commons.wikimedia.org/w/api.php",
+                headers={"User-Agent": "EdgeAssistantPro/1.0 (https://assistent.edgetec.org)"},
+                params={"action": "query", "meta": "siteinfo", "format": "json"},
+                timeout=8,
+            )
+            ms = int((time.perf_counter() - t0) * 1000)
+            if r.status_code == 200:
+                return self._row("wikimedia", "Wikimedia Commons API", "connected", ms, "লাইভ যাচাই সফল · Keyless Ready", chain)
+            return self._row("wikimedia", "Wikimedia Commons API", "unverified", ms, f"HTTP {r.status_code}", chain)
+        except Exception as exc:
+            return self._row("wikimedia", "Wikimedia Commons API", "unverified", int((time.perf_counter() - t0) * 1000), str(exc)[:100], chain)
+
+    def _probe_openverse(self) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        chain = "Openverse CC Photos & Audio (Keyless)"
+        if not self.settings.enable_openverse:
+            return self._row("openverse", "Openverse CC Media API", "missing", 0, "সেটিংসে বন্ধ করা আছে", chain)
+        try:
+            r = requests.get(
+                "https://api.openverse.org/v1/images/",
+                headers={"User-Agent": "EdgeAssistantPro/1.0 (https://assistent.edgetec.org)"},
+                params={"q": "nature", "page_size": 1},
+                timeout=8,
+            )
+            ms = int((time.perf_counter() - t0) * 1000)
+            if r.status_code == 200:
+                return self._row("openverse", "Openverse CC Media API", "connected", ms, "লাইভ যাচাই সফল · CC Photos + Audio", chain)
+            if r.status_code == 429:
+                return self._row("openverse", "Openverse CC Media API", "rate_limited", ms, "অনুরোধের সীমা পূর্ণ (HTTP 429)", chain)
+            return self._row("openverse", "Openverse CC Media API", "unverified", ms, f"HTTP {r.status_code}", chain)
+        except Exception as exc:
+            return self._row("openverse", "Openverse CC Media API", "unverified", int((time.perf_counter() - t0) * 1000), str(exc)[:100], chain)
+
+    def _probe_freesound(self) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        key = self.settings.freesound_api_key
+        chain = "Freesound BGM & SFX → Openverse Audio"
+        if not key:
+            return self._row("freesound", "Freesound BGM & SFX API", "missing", 0, "FREESOUND_API_KEY কনফিগার করা নেই", chain)
+        try:
+            r = requests.get(
+                "https://freesound.org/apiv2/search/text/",
+                params={"query": "ambient", "token": key, "page_size": 1},
+                timeout=8,
+            )
+            ms = int((time.perf_counter() - t0) * 1000)
+            if r.status_code == 200:
+                return self._row("freesound", "Freesound BGM & SFX API", "connected", ms, "লাইভ যাচাই সফল · Royalty-Free BGM/SFX", chain)
+            if r.status_code == 429:
+                return self._row("freesound", "Freesound BGM & SFX API", "rate_limited", ms, "অনুরোধের সীমা পূর্ণ (HTTP 429)", chain)
+            return self._row("freesound", "Freesound BGM & SFX API", "access_denied", ms, f"HTTP {r.status_code}", chain)
+        except Exception as exc:
+            return self._row("freesound", "Freesound BGM & SFX API", "unverified", int((time.perf_counter() - t0) * 1000), str(exc)[:100], chain)
+
     def test_all_apis(self) -> dict[str, Any]:
-        """Run all 10 live API connectivity tests concurrently and persist results."""
+        """Run all live API connectivity tests concurrently and persist results."""
         probes = [
             self._probe_gemini,
             self._probe_pixabay,
             self._probe_pexels,
+            self._probe_unsplash,
+            self._probe_wikimedia,
+            self._probe_openverse,
+            self._probe_freesound,
             self._probe_youtube_api,
             self._probe_youtube_oauth,
             self._probe_facebook,

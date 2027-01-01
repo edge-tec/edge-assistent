@@ -20,6 +20,7 @@ import requests
 from moviepy import CompositeVideoClip, AudioFileClip, ColorClip, VideoClip, VideoFileClip, concatenate_videoclips, vfx
 
 from config.settings import Settings
+from modules.free_media import FreeMediaClient
 from modules.video_checks import VideoLibrary, digest
 from modules.script_generator import GeneratedScript, ScriptScene
 from src.ffmpeg_tools import resolve_ffmpeg
@@ -231,6 +232,12 @@ class MediaEngine:
         fps = 30
 
         stock = StockClient(self._settings.pexels_api_key, self._settings.pixabay_api_key)
+        free_media = FreeMediaClient(
+            unsplash_key=self._settings.unsplash_access_key,
+            freesound_key=self._settings.freesound_api_key,
+            enable_wikimedia=self._settings.enable_wikimedia_commons,
+            enable_openverse=self._settings.enable_openverse,
+        )
         scene_items: list[_SceneMedia] = []
 
         library = VideoLibrary(self._settings)
@@ -285,7 +292,20 @@ class MediaEngine:
                     dest_mp4=temp_dir / f"scene_{idx:02d}_clip.mp4",
                 )
 
-            if not self._settings.footage_only and clip_path is None and self._ai_img is not None and self._settings.ai_visuals_mode in ("fallback", "always"):
+            if clip_path is None and self._settings.ai_visuals_mode != "always":
+                photo_path, photo_meta = free_media.fetch_photo(
+                    primary=scene.visual_query,
+                    fallback=scene.fallback_query,
+                    orientation=orientation,
+                    dest_img=temp_dir / f"scene_{idx:02d}_photo",
+                    restricted=restricted | reserved,
+                )
+                if photo_path is not None:
+                    img_path = photo_path
+                    if photo_meta:
+                        stock.sources[photo_path.name] = photo_meta
+
+            if not self._settings.footage_only and clip_path is None and img_path is None and self._ai_img is not None and self._settings.ai_visuals_mode in ("fallback", "always"):
                 img_path = self._ai_img.generate_scene_image(
                     visual_query=scene.visual_query + (" · " + scene.art_direction if scene.art_direction else ""),
                     narration=scene.narration,
@@ -359,11 +379,22 @@ class MediaEngine:
                     completed.pop(key,None)
                 checkpoint.write_text(json.dumps(completed))
                 raise MissingVisuals(invalid,run_dir)
+        effective_bgm = self._settings.bgm_path
+        if (not effective_bgm or not effective_bgm.is_file()) and (
+            self._settings.freesound_api_key or self._settings.enable_openverse
+        ):
+            bgm_query = f"{self._settings.channel_niche} ambient instrumental background music"
+            fetched_bgm, bgm_meta = free_media.fetch_bgm(bgm_query, temp_dir / "auto_bgm.mp3")
+            if fetched_bgm and fetched_bgm.is_file():
+                effective_bgm = fetched_bgm
+                if bgm_meta:
+                    logger.info("Auto-selected royalty-free BGM from %s: %s", bgm_meta.get("provider"), bgm_meta.get("name"))
+
         self._postprocess_ffmpeg(
             raw_mp4=raw_mp4,
             sub_path=burn_sub,
             sub_font=sub_font,
-            bgm_path=self._settings.bgm_path,
+            bgm_path=effective_bgm,
             watermark_path=self._settings.watermark_path,
             width=width,
             final_mp4=final_mp4,
