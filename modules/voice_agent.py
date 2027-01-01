@@ -713,21 +713,27 @@ class BanglaVoiceAgent:
                 provider = "local"
                 yield from local
                 return
-            # Direct primary routing if user chose In-House AI / Grok / Groq / OpenRouter as primary
+            # Direct primary routing if user chose In-House AI / Grok / Groq / OpenRouter as primary (supports BOTH text & voice!)
             primary_mode = getattr(self.settings, "ai_primary_provider", "gemini") or "gemini"
-            if primary_mode != "gemini" and transcript:
-                from modules.ai_failover import MultiProviderFailoverEngine
-                res = MultiProviderFailoverEngine(self.settings).run_chat_with_tools(
-                    user_text=transcript,
-                    system_instruction=self.system_prompt(),
-                    tools=tools_for_turn,
-                    preferred_provider_id=primary_mode,
-                    notify_switch=False,
-                )
-                if res:
-                    provider = primary_mode
-                    yield _strip_markdown_for_speech(res[0])
-                    return
+            if primary_mode != "gemini":
+                from modules.ai_failover import MultiProviderFailoverEngine, transcribe_with_groq_whisper
+                user_msg = (transcript or "").strip()
+                if not user_msg and audio_bytes is not None:
+                    user_msg = transcribe_with_groq_whisper(self.settings, audio_bytes, mime_type)
+                    if user_msg:
+                        question = user_msg
+                if user_msg:
+                    res = MultiProviderFailoverEngine(self.settings).run_chat_with_tools(
+                        user_text=user_msg,
+                        system_instruction=self.system_prompt(),
+                        tools=tools_for_turn,
+                        preferred_provider_id=primary_mode,
+                        notify_switch=False,
+                    )
+                    if res:
+                        provider = primary_mode
+                        yield _strip_markdown_for_speech(res[0])
+                        return
             transient_failures = 0
             quota_failures = 0
             blocked = None
@@ -795,15 +801,20 @@ class BanglaVoiceAgent:
                 provider = "interrupted"
                 yield "সংযোগ বিচ্ছিন্ন হয়েছে। কোনো কাজ আবার পাঠানোর আগে তার অবস্থা দেখে নিন।"
                 return
-            # Automatic Multi-Provider Failover (Grok -> Groq Free -> Cerebras -> OpenRouter -> Mistral -> HF -> In-House Ollama) with FULL Tools!
+            # Automatic Multi-Provider Failover (Grok -> Groq Free -> Cerebras -> OpenRouter -> Mistral -> HF -> In-House Ollama) with FULL Tools + Groq Whisper Voice STT!
             failover_reason = (
                 "Gemini rate limit / quota" if (quota_failures or isinstance(blocked, api_quota.BudgetExceeded))
                 else "Gemini unavailable"
             )
-            if transcript:
-                from modules.ai_failover import MultiProviderFailoverEngine
+            from modules.ai_failover import MultiProviderFailoverEngine, transcribe_with_groq_whisper
+            fallback_msg = (transcript or "").strip()
+            if not fallback_msg and audio_bytes is not None:
+                fallback_msg = transcribe_with_groq_whisper(self.settings, audio_bytes, mime_type)
+                if fallback_msg:
+                    question = fallback_msg
+            if fallback_msg:
                 multi_res = MultiProviderFailoverEngine(self.settings).run_chat_with_tools(
-                    user_text=transcript,
+                    user_text=fallback_msg,
                     system_instruction=self.system_prompt(),
                     tools=tools_for_turn,
                     reason=failover_reason,

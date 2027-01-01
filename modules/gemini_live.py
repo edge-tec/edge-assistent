@@ -159,9 +159,29 @@ async def run_live_websocket(
         await websocket.close(code=1000)
         return
 
+    from modules.ai_failover import configured_failover_providers
+    has_failover = bool(configured_failover_providers(settings))
+
     if not settings.gemini_api_key.strip():
-        await websocket.send_json({"type": "error", "message": "GEMINI_API_KEY কনফিগার করা নেই।"})
-        await websocket.close(code=1011)
+        if has_failover:
+            await websocket.send_json({"type": "switch_to_handsfree", "reason": "GEMINI_API_KEY নেই — স্বয়ংক্রিয়ভাবে Hands-Free মোডে সুইচ হচ্ছে..."})
+            await websocket.close(code=1000)
+        else:
+            await websocket.send_json({"type": "error", "message": "GEMINI_API_KEY কনফিগার করা নেই।"})
+            await websocket.close(code=1011)
+        return
+
+    # If user selected a non-Gemini primary AI (Groq / In-House Ollama / Grok) or Gemini is rate-limited, switch smoothly to Hands-Free Voice!
+    primary = getattr(settings, "ai_primary_provider", "gemini") or "gemini"
+    gem_wait = gemini_limits.remaining(settings.gemini_api_key, settings.gemini_model, path=settings.db_path)
+    if has_failover and (primary != "gemini" or gem_wait > 0):
+        reason = (
+            f"Primary AI ({primary}) চালু আছে — স্বয়ংক্রিয়ভাবে Hands-Free ভয়েসে সুইচ হচ্ছে..."
+            if primary != "gemini"
+            else "Gemini-র কোটা শেষ — স্বয়ংক্রিয়ভাবে Groq / In-House AI Hands-Free ভয়েসে সুইচ হচ্ছে..."
+        )
+        await websocket.send_json({"type": "switch_to_handsfree", "reason": reason})
+        await websocket.close(code=1000)
         return
 
     agent = BanglaVoiceAgent(settings=settings)
@@ -203,6 +223,14 @@ async def run_live_websocket(
         logger.warning("Failed to create Gemini Live 1 interaction: %s", gemini_limits.category(exc))
         message = "Gemini Live সংযোগ তৈরি করা যায়নি।"
         if isinstance(exc,(api_quota.BudgetExceeded,gemini_limits.RateLimited)):
+            from modules.ai_failover import configured_failover_providers
+            if configured_failover_providers(settings):
+                await websocket.send_json({
+                    "type": "switch_to_handsfree",
+                    "reason": "Gemini অনুরোধসীমা পূর্ণ — স্বয়ংক্রিয়ভাবে Groq / In-House AI Hands-Free ভয়েসে সুইচ হচ্ছে...",
+                })
+                await websocket.close(code=1000)
+                return
             message = f"অনুরোধসীমা পূর্ণ। প্রায় {exc.seconds} সেকেন্ড পরে চেষ্টা করুন।"
         await websocket.send_json({"type":"error","message":message})
         await websocket.close(code=1011)

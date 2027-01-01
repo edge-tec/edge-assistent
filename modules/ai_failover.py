@@ -137,6 +137,34 @@ def _notify_telegram_switch(cfg: Settings, from_provider: str, to_provider: str,
         pass
 
 
+def transcribe_with_groq_whisper(cfg: Settings, audio_bytes: bytes, mime_type: str = "audio/webm") -> str:
+    """Fast, free Bangla/Banglish speech-to-text via Groq Whisper (whisper-large-v3-turbo) when Gemini is rate-limited."""
+    if not cfg.groq_api_key or not audio_bytes:
+        return ""
+    media = (mime_type or "audio/webm").split(";")[0].strip().lower()
+    ext = {
+        "audio/webm": "webm",
+        "audio/mp4": "m4a",
+        "audio/wav": "wav",
+        "audio/x-wav": "wav",
+        "audio/ogg": "ogg",
+        "audio/mpeg": "mp3",
+    }.get(media, "webm")
+    try:
+        resp = requests.post(
+            "https://api.groq.com/openai/v1/audio/transcriptions",
+            headers={"Authorization": f"Bearer {cfg.groq_api_key}"},
+            files={"file": (f"voice.{ext}", audio_bytes, media)},
+            data={"model": "whisper-large-v3-turbo", "language": "bn"},
+            timeout=(5, 20),
+        )
+        if resp.status_code == 200:
+            return str((resp.json() or {}).get("text") or "").strip()
+    except Exception as exc:
+        logger.warning("Groq Whisper STT failed: %s", exc)
+    return ""
+
+
 class MultiProviderFailoverEngine:
     """Executes chat + tool-calling across Grok, Free Open APIs, and In-House Ollama."""
 

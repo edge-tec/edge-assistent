@@ -3323,6 +3323,11 @@ async function startGeminiLiveCall() {
         }
         if (typeof refreshReminders === "function") refreshReminders();
         if (typeof refreshExecList === "function") refreshExecList();
+      } else if (msg.type === "switch_to_handsfree") {
+        stopGeminiLiveCall(msg.reason || "🔄 Hands-Free লাইভ ভয়েসে সুইচ হচ্ছে...");
+        setTimeout(() => {
+          if (!liveMode && typeof startLiveMode === "function") startLiveMode();
+        }, 250);
       } else if (msg.type === "reconnect_required") {
         if (!_userEndedLiveCall && _liveReconnectAttempts < 5) {
           _liveReconnectAttempts++;
