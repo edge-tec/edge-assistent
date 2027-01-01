@@ -56,7 +56,11 @@ def _post_fb_dm_reply(page_id: str, recipient_psid: str, reply_text: str, token:
         resp = requests.post(
             f"https://graph.facebook.com/v21.0/{page_id}/messages",
             params={"access_token": token},
-            json={"recipient": {"id": recipient_psid}, "message": {"text": reply_text}},
+            json={
+                "messaging_type": "RESPONSE",
+                "recipient": {"id": recipient_psid},
+                "message": {"text": reply_text},
+            },
             timeout=15,
         )
         resp.raise_for_status()

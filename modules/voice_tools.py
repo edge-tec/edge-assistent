@@ -822,6 +822,247 @@ class VoiceToolRegistry:
         )
         return client.list_areas()
 
+    def read_facebook_page_posts(self, limit: int = 5) -> dict[str, Any]:
+        """Read recent posts published on the connected Facebook Page (post_id, text, date, likes, comments count, link)."""
+        import requests
+        self.triggered_actions.append(f"read_facebook_page_posts(limit={limit})")
+        page_id = (self.settings.fb_page_id or "").strip()
+        token = (self.settings.fb_page_access_token or "").strip()
+        if not page_id or not token:
+            return {"ok": False, "error": "Facebook Page ID বা Page Access Token সেট করা নেই।"}
+        try:
+            r = requests.get(
+                f"https://graph.facebook.com/v21.0/{page_id}/posts",
+                params={
+                    "fields": "id,message,story,created_time,permalink_url,likes.summary(true),comments.summary(true)",
+                    "limit": max(1, min(int(limit), 15)),
+                    "access_token": token,
+                },
+                timeout=10,
+            )
+            data = r.json()
+            if r.status_code != 200:
+                err = (data.get("error") or {}).get("message") or f"HTTP {r.status_code}"
+                return {"ok": False, "error": err, "hint": "Token-এ pages_read_engagement ও pages_read_user_content পারমিশন থাকতে হবে।"}
+            posts = []
+            for p in (data.get("data") or []):
+                posts.append({
+                    "post_id": p.get("id", ""),
+                    "text": (p.get("message") or p.get("story") or "(মিডিয়া/ছবি পোস্ট)")[:300],
+                    "created_time": p.get("created_time", ""),
+                    "likes": ((p.get("likes") or {}).get("summary") or {}).get("total_count", 0),
+                    "comments_count": ((p.get("comments") or {}).get("summary") or {}).get("total_count", 0),
+                    "url": p.get("permalink_url", ""),
+                })
+            return {"ok": True, "count": len(posts), "posts": posts}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)[:180]}
+
+    def read_facebook_post_comments(self, post_id: str = "", limit: int = 15) -> dict[str, Any]:
+        """Read live comments from a specific Facebook post_id, or across the latest 5 posts on the Page if post_id is empty."""
+        import requests
+        self.triggered_actions.append(f"read_facebook_post_comments(post_id={post_id!r})")
+        page_id = (self.settings.fb_page_id or "").strip()
+        token = (self.settings.fb_page_access_token or "").strip()
+        if not page_id or not token:
+            return {"ok": False, "error": "Facebook Page ID বা Page Access Token সেট করা নেই।"}
+        try:
+            comments_out: list[dict[str, Any]] = []
+            if post_id.strip():
+                r = requests.get(
+                    f"https://graph.facebook.com/v21.0/{post_id.strip()}/comments",
+                    params={
+                        "fields": "id,message,from,created_time,comment_count",
+                        "order": "reverse_chronological",
+                        "limit": max(1, min(int(limit), 25)),
+                        "access_token": token,
+                    },
+                    timeout=10,
+                )
+                data = r.json()
+                if r.status_code != 200:
+                    err = (data.get("error") or {}).get("message") or f"HTTP {r.status_code}"
+                    return {"ok": False, "error": err}
+                for c in (data.get("data") or []):
+                    sender = c.get("from") or {}
+                    comments_out.append({
+                        "comment_id": c.get("id", ""),
+                        "post_id": post_id.strip(),
+                        "author": sender.get("name", "User"),
+                        "is_own_page": str(sender.get("id", "")) == page_id,
+                        "message": c.get("message", ""),
+                        "created_time": c.get("created_time", ""),
+                    })
+            else:
+                r = requests.get(
+                    f"https://graph.facebook.com/v21.0/{page_id}/feed",
+                    params={
+                        "fields": "id,message,comments.order(reverse_chronological).limit(10){id,message,from,created_time}",
+                        "limit": 5,
+                        "access_token": token,
+                    },
+                    timeout=12,
+                )
+                data = r.json()
+                if r.status_code != 200:
+                    err = (data.get("error") or {}).get("message") or f"HTTP {r.status_code}"
+                    return {"ok": False, "error": err, "hint": "Token-এ pages_read_engagement পারমিশন নিশ্চিত করুন।"}
+                for post in (data.get("data") or []):
+                    pid = post.get("id", "")
+                    ptext = (post.get("message") or "")[:90]
+                    for c in ((post.get("comments") or {}).get("data") or []):
+                        sender = c.get("from") or {}
+                        comments_out.append({
+                            "comment_id": c.get("id", ""),
+                            "post_id": pid,
+                            "post_preview": ptext,
+                            "author": sender.get("name", "User"),
+                            "is_own_page": str(sender.get("id", "")) == page_id,
+                            "message": c.get("message", ""),
+                            "created_time": c.get("created_time", ""),
+                        })
+                        if len(comments_out) >= max(1, min(int(limit), 25)):
+                            break
+            return {"ok": True, "count": len(comments_out), "comments": comments_out}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)[:180]}
+
+    def reply_to_facebook_comment(self, comment_id: str, reply_text: str) -> dict[str, Any]:
+        """Post a direct reply to a Facebook Page comment by its comment_id."""
+        import requests
+        from database.community_db import CommunityDB
+        self.triggered_actions.append(f"reply_to_facebook_comment({comment_id})")
+        token = (self.settings.fb_page_access_token or "").strip()
+        cid = (comment_id or "").strip()
+        msg = (reply_text or "").strip()
+        if not token or not cid or not msg:
+            return {"ok": False, "error": "comment_id, reply_text এবং Facebook Page Access Token প্রয়োজন।"}
+        try:
+            r = requests.post(
+                f"https://graph.facebook.com/v21.0/{cid}/comments",
+                data={"message": msg, "access_token": token},
+                timeout=12,
+            )
+            data = r.json()
+            if r.status_code != 200:
+                err = (data.get("error") or {}).get("message") or f"HTTP {r.status_code}"
+                return {"ok": False, "error": err, "hint": "Token-এ pages_manage_engagement পারমিশন থাকতে হবে।"}
+            CommunityDB(self.settings.db_path).log_interaction(
+                platform="facebook",
+                interaction_type="comment",
+                external_id=cid,
+                user_text="[Voice Assistant Reply]",
+                bot_reply=msg,
+            )
+            return {"ok": True, "status": "replied", "reply_id": data.get("id", ""), "comment_id": cid}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)[:180]}
+
+    def read_facebook_messenger_messages(self, limit: int = 10) -> dict[str, Any]:
+        """Read recent Facebook Page Messenger (DM) inbox conversations and messages in real time."""
+        import requests
+        self.triggered_actions.append(f"read_facebook_messenger_messages(limit={limit})")
+        page_id = (self.settings.fb_page_id or "").strip()
+        token = (self.settings.fb_page_access_token or "").strip()
+        if not page_id or not token:
+            return {"ok": False, "error": "Facebook Page ID বা Page Access Token সেট করা নেই।"}
+        try:
+            r = requests.get(
+                f"https://graph.facebook.com/v21.0/{page_id}/conversations",
+                params={
+                    "platform": "messenger",
+                    "fields": "id,updated_time,participants,messages.limit(5){id,message,from,created_time}",
+                    "limit": max(1, min(int(limit), 15)),
+                    "access_token": token,
+                },
+                timeout=12,
+            )
+            data = r.json()
+            if r.status_code != 200:
+                err = (data.get("error") or {}).get("message") or f"HTTP {r.status_code}"
+                return {
+                    "ok": False,
+                    "error": err,
+                    "hint": "মেসেঞ্জার ইনবক্স পড়ার জন্য Facebook Page Access Token-এ অবশ্যই pages_messaging পারমিশন যুক্ত করে নতুন Token জেনারেট করতে হবে।",
+                }
+            convos = []
+            for cv in (data.get("data") or []):
+                msgs = ((cv.get("messages") or {}).get("data")) or []
+                participants = ((cv.get("participants") or {}).get("data")) or []
+                customer = next((p for p in participants if str(p.get("id", "")) != page_id), {})
+                formatted_msgs = [
+                    {
+                        "message_id": m.get("id", ""),
+                        "from_name": (m.get("from") or {}).get("name", "User"),
+                        "from_id": str((m.get("from") or {}).get("id", "")),
+                        "is_from_page": str((m.get("from") or {}).get("id", "")) == page_id,
+                        "text": m.get("message", ""),
+                        "created_time": m.get("created_time", ""),
+                    }
+                    for m in msgs
+                ]
+                latest = formatted_msgs[0] if formatted_msgs else {}
+                convos.append({
+                    "conversation_id": cv.get("id", ""),
+                    "customer_name": customer.get("name") or latest.get("from_name") or "Messenger User",
+                    "recipient_psid": str(customer.get("id") or ("" if latest.get("is_from_page") else latest.get("from_id", ""))),
+                    "needs_reply": bool(latest and not latest.get("is_from_page")),
+                    "latest_message": latest.get("text", ""),
+                    "updated_time": cv.get("updated_time", ""),
+                    "recent_messages": formatted_msgs[:4],
+                })
+            return {"ok": True, "count": len(convos), "conversations": convos}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)[:180]}
+
+    def reply_to_facebook_messenger_dm(self, recipient_psid: str, reply_text: str) -> dict[str, Any]:
+        """Send a direct Messenger DM reply to a user (recipient_psid) from the connected Facebook Page."""
+        import requests
+        from database.community_db import CommunityDB
+        self.triggered_actions.append(f"reply_to_facebook_messenger_dm({recipient_psid})")
+        page_id = (self.settings.fb_page_id or "").strip()
+        token = (self.settings.fb_page_access_token or "").strip()
+        psid = (recipient_psid or "").strip()
+        msg = (reply_text or "").strip()
+        if not page_id or not token or not psid or not msg:
+            return {"ok": False, "error": "recipient_psid, reply_text এবং Facebook Page Credentials প্রয়োজন।"}
+        try:
+            r = requests.post(
+                f"https://graph.facebook.com/v21.0/{page_id}/messages",
+                params={"access_token": token},
+                json={
+                    "messaging_type": "RESPONSE",
+                    "recipient": {"id": psid},
+                    "message": {"text": msg},
+                },
+                timeout=12,
+            )
+            data = r.json()
+            if r.status_code != 200:
+                err = (data.get("error") or {}).get("message") or f"HTTP {r.status_code}"
+                return {
+                    "ok": False,
+                    "error": err,
+                    "hint": "মেসেঞ্জার রিপ্লাই পাঠাতে Token-এ pages_messaging পারমিশন এবং গ্রাহকের শেষ মেসেজের ২৪ ঘণ্টার মধ্যে রিপ্লাই হতে হবে।",
+                }
+            CommunityDB(self.settings.db_path).log_interaction(
+                platform="facebook",
+                interaction_type="dm",
+                external_id=str(data.get("message_id") or f"dm_{psid}_{int(time.time())}"),
+                user_text=f"[Voice Assistant DM to {psid}]",
+                bot_reply=msg,
+            )
+            return {"ok": True, "status": "sent", "message_id": data.get("message_id", ""), "recipient_psid": psid}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)[:180]}
+
+    def auto_reply_pending_facebook_comments_and_dms(self) -> dict[str, Any]:
+        """Immediately scan and auto-reply to all pending Facebook Page comments and Messenger DMs using ToLet24 grounded AI."""
+        from modules.fb_auto_poller import FacebookAutoPoller
+        self.triggered_actions.append("auto_reply_pending_facebook_comments_and_dms()")
+        stats = FacebookAutoPoller(self.settings).poll_once()
+        return {"ok": True, **stats}
+
     def check_connected_platforms(self) -> dict[str, Any]:
         """Report recent integration checks including connected Facebook Page name. Direct users to Settings > Test integrations for fresh results."""
         self.triggered_actions.append("check_connected_platforms()")
@@ -966,6 +1207,12 @@ class VoiceToolRegistry:
             self.generate_executive_report,
             self.get_all_connected_sites_and_details,
             self.get_connected_facebook_page,
+            self.read_facebook_page_posts,
+            self.read_facebook_post_comments,
+            self.reply_to_facebook_comment,
+            self.read_facebook_messenger_messages,
+            self.reply_to_facebook_messenger_dm,
+            self.auto_reply_pending_facebook_comments_and_dms,
             self.search_tolet24_listings,
             self.get_tolet24_site_knowledge,
             self.list_tolet24_areas,

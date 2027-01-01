@@ -91,6 +91,7 @@ class FacebookAutoPoller:
             resp = requests.get(
                 f"https://graph.facebook.com/v21.0/{page_id}/conversations",
                 params={
+                    "platform": "messenger",
                     "fields": "id,messages.limit(3){id,message,from,created_time}",
                     "limit": 10,
                     "access_token": token,
