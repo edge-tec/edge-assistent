@@ -209,10 +209,11 @@ class MultiProviderFailoverEngine:
             {"role": "user", "content": user_text},
         ]
         timeout = (5, 45) if spec.is_inhouse else (5, 22)
+        active_model = spec.model
 
         for hop in range(4):
             body: dict[str, Any] = {
-                "model": spec.model,
+                "model": active_model,
                 "messages": messages,
                 "temperature": 0.2,
                 "max_tokens": 700,
@@ -222,6 +223,23 @@ class MultiProviderFailoverEngine:
                 body["tool_choice"] = "auto"
 
             resp = requests.post(url, headers=headers, json=body, timeout=timeout)
+            # If model ID returned 404 (deprecated/unavailable on account), auto-discover a live chat model from /models
+            if resp.status_code == 404 and hop == 0:
+                try:
+                    mr = requests.get(f"{spec.base_url}/models", headers=headers, timeout=8)
+                    if mr.status_code == 200:
+                        mids = [str(m.get("id") or "") for m in (mr.json().get("data") or []) if isinstance(m, dict)]
+                        preferred = next(
+                            (m for m in mids if any(k in m.lower() for k in ("llama-3.3", "llama-3.1", "qwen", "gemma", "gpt-oss", "mixtral"))
+                             and not any(bad in m.lower() for bad in ("whisper", "guard", "tts", "embed", "vision"))),
+                            next((m for m in mids if m and not any(bad in m.lower() for bad in ("whisper", "guard", "tts", "embed"))), ""),
+                        )
+                        if preferred and preferred != active_model:
+                            active_model = preferred
+                            body["model"] = active_model
+                            resp = requests.post(url, headers=headers, json=body, timeout=timeout)
+                except Exception:
+                    pass
             # If a free model does not support tool calling (HTTP 400), retry once without tools
             if resp.status_code == 400 and "tools" in body:
                 body.pop("tools", None)
