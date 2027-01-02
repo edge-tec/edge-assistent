@@ -108,6 +108,52 @@ def watch_studio(ops):
         time.sleep(15)
 
 
+def start_autonomous_task_pool(ops):
+    """Run the multi-queue parallel worker pool & self-healing engine 24/7 independent of any browser session."""
+    from modules.fb_auto_poller import FacebookAutoPoller
+    from modules.render_recovery import run_recoverable_video_task
+    from modules.task_engine import ParallelTaskPool, PersistentTaskEngine
+    from modules.youtube_studio_engine import AutonomousYouTubeStudio
+
+    cfg = live_settings()
+    engine = PersistentTaskEngine(cfg)
+
+    def _handle_research(task, eng):
+        eng.update_task(task["task_id"], status="Processing", current_stage="live_topic_research", progress_pct=40.0)
+        studio = AutonomousYouTubeStudio(live_settings())
+        topics = studio.discover_live_topics(task["instructions"], allow_network=True)
+        eng.save_checkpoint(task["task_id"], "research_complete", {"topics": topics})
+        return {"assets": {"topics": topics}}
+
+    def _handle_ai(task, eng):
+        eng.update_task(task["task_id"], status="Processing", current_stage="ai_generation", progress_pct=35.0)
+        res = eng.failover.execute_with_failover(
+            prompt=task["instructions"],
+            system_instruction="You are Edge Assistant. Complete the assigned task thoroughly.",
+            task_id=task["task_id"],
+            on_switch=lambda f, t, r: eng.update_task(task["task_id"], status="Switching API", active_provider=t, backup_provider=f),
+        )
+        eng.save_checkpoint(task["task_id"], "ai_output", res)
+        return {"assets": {"provider": res["provider_id"], "text": res["text"][:1000]}}
+
+    def _handle_fb(task, eng):
+        eng.update_task(task["task_id"], status="Processing", current_stage="facebook_sync", progress_pct=50.0)
+        stats = FacebookAutoPoller(live_settings()).poll_once()
+        eng.save_checkpoint(task["task_id"], "facebook_sync", stats)
+        return {"assets": stats}
+
+    handlers = {
+        "video_production": run_recoverable_video_task,
+        "research": _handle_research,
+        "ai_generation": _handle_ai,
+        "facebook_automation": _handle_fb,
+        "default": _handle_ai,
+    }
+    pool = ParallelTaskPool(engine, handlers)
+    pool.start(queue_workers={"research": 2, "ai_generation": 2, "rendering": 1, "publishing": 1, "general": 2})
+    return pool
+
+
 def main():
     cfg = Settings()
     setup_logging(cfg)
@@ -127,6 +173,7 @@ def main():
         threading.Thread(target=watch_videos,args=(ops,),daemon=True).start()
         threading.Thread(target=watch_facebook_community,args=(ops,),daemon=True).start()
         threading.Thread(target=watch_competitor_trends,args=(ops,),daemon=True).start()
+        start_autonomous_task_pool(ops)
         next_check = 0
         while True:
             if time.monotonic() >= next_check:

@@ -108,6 +108,10 @@ def build_openai_tool_schemas(tools: list[Callable[..., Any]]) -> tuple[list[dic
 def configured_failover_providers(cfg: Settings) -> list[ProviderSpec]:
     """Return all configured failover providers in priority order (ends with Zero-Rate-Limit In-House Ollama)."""
     providers: list[ProviderSpec] = []
+    if getattr(cfg, "openai_api_key", ""):
+        providers.append(ProviderSpec("openai", "OpenAI", "https://api.openai.com/v1", cfg.openai_model or "gpt-4o-mini", cfg.openai_api_key))
+    if getattr(cfg, "deepseek_api_key", ""):
+        providers.append(ProviderSpec("deepseek", "DeepSeek", "https://api.deepseek.com/v1", cfg.deepseek_model or "deepseek-chat", cfg.deepseek_api_key))
     if cfg.grok_api_key:
         providers.append(ProviderSpec("grok", "xAI Grok", "https://api.x.ai/v1", cfg.grok_model or "grok-3-mini", cfg.grok_api_key))
     if cfg.groq_api_key:
@@ -120,6 +124,8 @@ def configured_failover_providers(cfg: Settings) -> list[ProviderSpec]:
         providers.append(ProviderSpec("mistral", "Mistral (Free)", "https://api.mistral.ai/v1", cfg.mistral_model or "mistral-small-latest", cfg.mistral_api_key))
     if cfg.hf_api_key:
         providers.append(ProviderSpec("huggingface", "Hugging Face (Free)", "https://router.huggingface.co/v1", cfg.hf_model or "Qwen/Qwen2.5-72B-Instruct", cfg.hf_api_key))
+    if getattr(cfg, "custom_llm_url", "") and getattr(cfg, "custom_llm_model", ""):
+        providers.append(ProviderSpec("custom", f"Custom AI ({cfg.custom_llm_model})", cfg.custom_llm_url.rstrip("/"), cfg.custom_llm_model, cfg.custom_llm_key or "none"))
     if cfg.inhouse_llm_enabled and cfg.inhouse_llm_url and cfg.inhouse_llm_model:
         providers.append(
             ProviderSpec(

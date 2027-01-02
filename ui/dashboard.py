@@ -145,6 +145,7 @@ MENU_GROUPS = [
     (
         "SYSTEM",
         [
+            ("task_center", "Task & Failover Hub", ":material/hub:"),
             ("ai_engines", "AI Engines & Failover", ":material/neurology:"),
             ("health", "Integration Health", ":material/health_and_safety:"),
             ("settings", "Settings", ":material/settings:"),
@@ -1057,24 +1058,44 @@ if active_page == "ai_engines":
             ae_inhouse_model = st.text_input("Ollama Model", value=settings.inhouse_llm_model, placeholder="qwen2.5:7b")
 
         st.divider()
-        st.markdown("#### ⚡ xAI Grok & Free Open APIs (অটো-ফেইলওভার)")
+        st.markdown("#### ⚡ OpenAI, Claude, DeepSeek, Grok, Free Open APIs & Custom Provider")
         c1, c2 = st.columns(2)
         with c1:
+            ae_openai_key = st.text_input("OpenAI API Key (platform.openai.com)", value=settings.openai_api_key, type="password")
+            ae_openai_model = st.text_input("OpenAI Model", value=settings.openai_model)
+            ae_anthropic_key = st.text_input("Anthropic Claude API Key (console.anthropic.com)", value=settings.anthropic_api_key, type="password")
+            ae_anthropic_model = st.text_input("Claude Model", value=settings.anthropic_model)
+            ae_deepseek_key = st.text_input("DeepSeek API Key (platform.deepseek.com)", value=settings.deepseek_api_key, type="password")
             ae_grok_key = st.text_input("xAI Grok API Key (console.x.ai)", value=settings.grok_api_key, type="password")
             ae_grok_model = st.text_input("Grok Model", value=settings.grok_model)
             ae_groq_key = st.text_input("Groq Free API Key (console.groq.com)", value=settings.groq_api_key, type="password")
             ae_groq_model = st.text_input("Groq Model", value=settings.groq_model)
+        with c2:
             ae_or_key = st.text_input("OpenRouter Free API Key (openrouter.ai)", value=settings.openrouter_api_key, type="password")
             ae_or_model = st.text_input("OpenRouter Model", value=settings.openrouter_model)
-        with c2:
             ae_cer_key = st.text_input("Cerebras Free API Key (cloud.cerebras.ai)", value=settings.cerebras_api_key, type="password")
             ae_mis_key = st.text_input("Mistral Free API Key (console.mistral.ai)", value=settings.mistral_api_key, type="password")
             ae_hf_key = st.text_input("Hugging Face Free Token (huggingface.co)", value=settings.hf_api_key, type="password")
+            ae_custom_url = st.text_input("Custom OpenAI-Compatible Base URL", value=settings.custom_llm_url, placeholder="https://api.example.com/v1")
+            ae_custom_model = st.text_input("Custom Model Name", value=settings.custom_llm_model)
+            ae_custom_key = st.text_input("Custom Provider API Key", value=settings.custom_llm_key, type="password")
+            ae_daily_bud = st.number_input("Daily AI Spend Cap (USD)", min_value=0.5, max_value=1000.0, value=float(settings.ai_daily_budget_usd))
+            ae_monthly_bud = st.number_input("Monthly AI Spend Cap (USD)", min_value=1.0, max_value=10000.0, value=float(settings.ai_monthly_budget_usd))
 
         if st.form_submit_button("💾 Save AI Engine Settings", type="primary", width="stretch"):
             save_env_settings({
                 "AI_PRIMARY_PROVIDER": ae_primary,
                 "GEMINI_API_KEYS": ",".join(k.strip() for k in ae_gemini_keys.replace("\n", ",").split(",") if k.strip()),
+                "OPENAI_API_KEY": ae_openai_key.strip(),
+                "OPENAI_MODEL": ae_openai_model.strip() or "gpt-4o-mini",
+                "ANTHROPIC_API_KEY": ae_anthropic_key.strip(),
+                "ANTHROPIC_MODEL": ae_anthropic_model.strip() or "claude-3-5-haiku-latest",
+                "DEEPSEEK_API_KEY": ae_deepseek_key.strip(),
+                "CUSTOM_LLM_URL": ae_custom_url.strip().rstrip("/"),
+                "CUSTOM_LLM_MODEL": ae_custom_model.strip(),
+                "CUSTOM_LLM_KEY": ae_custom_key.strip(),
+                "AI_DAILY_BUDGET_USD": str(float(ae_daily_bud)),
+                "AI_MONTHLY_BUDGET_USD": str(float(ae_monthly_bud)),
                 "INHOUSE_LLM_ENABLED": "true" if ae_inhouse_on else "false",
                 "INHOUSE_LLM_URL": ae_inhouse_url.strip().rstrip("/") or "http://127.0.0.1:11434/v1",
                 "INHOUSE_LLM_MODEL": ae_inhouse_model.strip() or "qwen2.5:7b",
@@ -1429,6 +1450,14 @@ if active_page == "settings":
             save_env_settings(updates)
             st.success("✅ সব সেটিংস সেভ হয়েছে এবং রিয়েল-টাইম অ্যাক্টিভ হয়ে গেছে!")
             st.rerun()
+
+
+# ------------------------------------------------------------------------------
+# TAB: Central Autonomous Task, Failover & Self-Healing Hub
+# ------------------------------------------------------------------------------
+if active_page == "task_center":
+    from ui.task_dashboard import render_task_center
+    render_task_center(settings)
 
 
 # ------------------------------------------------------------------------------

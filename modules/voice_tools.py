@@ -1464,6 +1464,38 @@ class VoiceToolRegistry:
             "projects": studio.list_projects(channel_name=channel_name, limit=15),
         }
 
+    def submit_autonomous_task(
+        self,
+        instructions: str,
+        task_type: str = "video_production",
+        priority: int = 60,
+        channel_name: str = "Main Channel",
+    ) -> dict[str, Any]:
+        """Immediately accept and persist a new parallel autonomous task (video_production, research, ai_generation, facebook_automation) without blocking other running tasks."""
+        from modules.task_engine import PersistentTaskEngine
+        qmap = {
+            "video_production": "rendering",
+            "research": "research",
+            "ai_generation": "ai_generation",
+            "facebook_automation": "general",
+        }
+        eng = PersistentTaskEngine(self.settings)
+        task = eng.create_task(
+            task_type=(task_type or "video_production").strip(),
+            instructions=(instructions or "").strip(),
+            queue_name=qmap.get((task_type or "").strip(), "general"),
+            priority=int(priority or 60),
+            config={"channel_name": (channel_name or "Main Channel").strip(), "topic": (instructions or "").strip()},
+        )
+        self.triggered_actions.append(f"submit_autonomous_task({task['task_id']})")
+        return {"ok": True, "task_id": task["task_id"], "status": task["status"], "queue": task["queue_name"]}
+
+    def get_autonomous_tasks_dashboard(self) -> dict[str, Any]:
+        """Return live status of all persistent autonomous tasks, active/backup AI providers, resource usage, and recovery status."""
+        from modules.task_engine import PersistentTaskEngine
+        self.triggered_actions.append("get_autonomous_tasks_dashboard()")
+        return PersistentTaskEngine(self.settings).dashboard_summary()
+
     def _tracked(self, fn):
         from functools import wraps
         @wraps(fn)
@@ -1546,5 +1578,7 @@ class VoiceToolRegistry:
             self.search_and_analyze_lifetime_memory,
             self.run_autonomous_youtube_studio_project,
             self.get_youtube_studio_projects_status,
+            self.submit_autonomous_task,
+            self.get_autonomous_tasks_dashboard,
         ]
         return [self._tracked(f) for f in tools]

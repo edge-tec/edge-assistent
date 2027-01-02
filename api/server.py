@@ -224,6 +224,11 @@ app.add_api_route("/voice/audio/{filename}", serve_voice_audio, methods=["GET"])
 app.add_api_websocket_route("/voice/live/ws", voice_live_ws)
 
 
+from api.task_api import router as task_router
+for _tr in task_router.routes:
+    app.add_api_route(_tr.path, _tr.endpoint, methods=list(_tr.methods))
+
+
 @app.get("/privacy", response_class=HTMLResponse)
 def privacy_policy_page() -> HTMLResponse:
     return HTMLResponse(render_privacy_policy())

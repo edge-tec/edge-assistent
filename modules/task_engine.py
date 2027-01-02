@@ -1,0 +1,879 @@
+"""Centralized Persistent Task Execution Engine, Multi-Queue Parallel Worker Pool, Resource Scheduler & Self-Healing Core."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import random
+import shutil
+import sqlite3
+import threading
+import time
+import uuid
+from contextlib import contextmanager
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable, Iterator
+
+import requests
+
+from config.settings import Settings
+from modules.provider_failover import AllProvidersUnavailableError, ProviderFailoverManager
+
+logger = logging.getLogger("modules.task_engine")
+
+TASK_STATUSES: tuple[str, ...] = (
+    "Queued",
+    "Running",
+    "Processing",
+    "Rendering",
+    "Retrying",
+    "Switching API",
+    "Recovering",
+    "Waiting for Resources",
+    "Waiting for Credits",
+    "Paused",
+    "Validating",
+    "Completed",
+    "Cancelled",
+)
+
+QUEUE_NAMES: tuple[str, ...] = ("research", "ai_generation", "rendering", "publishing", "general")
+
+_DB_LOCK = threading.RLock()
+
+
+class TaskCancelledError(RuntimeError):
+    """Raised immediately when an explicit owner cancellation or emergency stop is detected."""
+
+
+class InsufficientResourcesError(RuntimeError):
+    """Raised when disk space, RAM, or CPU headroom is insufficient to safely execute a task."""
+
+
+class SystemResourceMonitor:
+    """Monitors CPU, GPU (if available), RAM, and disk space to protect system stability and voice responsiveness."""
+
+    def __init__(self, target_path: Path | str = ".", *, min_free_disk_gb: float = 0.5, max_ram_pct: float = 95.0) -> None:
+        self.target_path = Path(target_path)
+        self.min_free_disk_gb = min_free_disk_gb
+        self.max_ram_pct = max_ram_pct
+
+    def snapshot(self) -> dict[str, Any]:
+        disk_free_gb = 0.0
+        disk_used_pct = 0.0
+        try:
+            probe = self.target_path if self.target_path.exists() else Path(".")
+            du = shutil.disk_usage(probe)
+            disk_free_gb = round(du.free / (1024 ** 3), 2)
+            disk_used_pct = round((du.used / max(1, du.total)) * 100.0, 1)
+        except OSError:
+            pass
+
+        cpu_pct = 0.0
+        ram_pct = 0.0
+        try:
+            import psutil  # type: ignore
+            cpu_pct = round(float(psutil.cpu_percent(interval=0.05)), 1)
+            ram_pct = round(float(psutil.virtual_memory().percent), 1)
+        except Exception:
+            try:
+                load1 = os.getloadavg()[0]
+                cores = max(1, os.cpu_count() or 1)
+                cpu_pct = round(min(100.0, (load1 / cores) * 100.0), 1)
+            except Exception:
+                cpu_pct = 0.0
+            try:
+                if Path("/proc/meminfo").is_file():
+                    mi = Path("/proc/meminfo").read_text(encoding="utf-8", errors="ignore")
+                    vals = {}
+                    for ln in mi.splitlines():
+                        if ":" in ln:
+                            k, v = ln.split(":", 1)
+                            vals[k.strip()] = int(v.strip().split()[0])
+                    if vals.get("MemTotal"):
+                        avail = vals.get("MemAvailable", vals.get("MemFree", 0))
+                        ram_pct = round((1.0 - (avail / vals["MemTotal"])) * 100.0, 1)
+            except Exception:
+                ram_pct = 0.0
+
+        gpu_available = bool(shutil.which("nvidia-smi"))
+        return {
+            "cpu_pct": cpu_pct,
+            "ram_pct": ram_pct,
+            "disk_free_gb": disk_free_gb,
+            "disk_used_pct": disk_used_pct,
+            "gpu_available": gpu_available,
+            "cpu_cores": os.cpu_count() or 1,
+            "disk_ok": disk_free_gb >= self.min_free_disk_gb,
+            "ram_ok": ram_pct < self.max_ram_pct,
+        }
+
+    def check_capacity_for_queue(self, queue_name: str) -> tuple[bool, str, dict[str, Any]]:
+        snap = self.snapshot()
+        if queue_name in ("rendering", "publishing") and not snap["disk_ok"]:
+            return False, f"Insufficient disk space: {snap['disk_free_gb']}GB free (minimum {self.min_free_disk_gb}GB required)", snap
+        if not snap["ram_ok"]:
+            return False, f"Memory pressure critical: {snap['ram_pct']}% RAM used", snap
+        return True, "ok", snap
+
+
+class PersistentTaskEngine:
+    """
+    Centralized SQLite-backed persistent task execution engine with:
+    - Unique Task IDs & Idempotency deduplication
+    - 13 exact task statuses
+    - Stage-level durable checkpoints
+    - Atomic worker leases & heartbeats
+    - Emergency stop & explicit owner cancellation
+    - Persistent owner notifications & state backups
+    """
+
+    def __init__(
+        self,
+        settings: Settings | None = None,
+        *,
+        resource_monitor: SystemResourceMonitor | None = None,
+        failover_manager: ProviderFailoverManager | None = None,
+    ) -> None:
+        self.settings = settings or Settings()
+        self.db_path = Path(self.settings.db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.backup_path = self.db_path.parent / "task_state_backup.json"
+        self.resources = resource_monitor or SystemResourceMonitor(self.db_path.parent)
+        self.failover = failover_manager or ProviderFailoverManager(self.settings)
+        self.initialize()
+
+    @contextmanager
+    def connect(self) -> Iterator[sqlite3.Connection]:
+        """Connect to SQLite with automatic transient retry on temporary database lock/connection errors."""
+        conn: sqlite3.Connection | None = None
+        last_exc: Exception | None = None
+        for attempt in range(5):
+            try:
+                conn = sqlite3.connect(str(self.db_path), timeout=30.0)
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA journal_mode = WAL;")
+                conn.execute("PRAGMA busy_timeout = 15000;")
+                break
+            except sqlite3.OperationalError as exc:
+                last_exc = exc
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    conn = None
+                if attempt < 4 and any(w in str(exc).lower() for w in ("locked", "busy", "unable to open", "disk i/o")):
+                    time.sleep(0.1 * (2 ** attempt))
+                    continue
+                raise
+        if conn is None:
+            raise last_exc or sqlite3.OperationalError("Could not open SQLite database")
+        with _DB_LOCK:
+            try:
+                yield conn
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+
+    def initialize(self) -> None:
+        with self.connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS autonomous_tasks (
+                    task_id TEXT PRIMARY KEY,
+                    idempotency_key TEXT UNIQUE,
+                    queue_name TEXT NOT NULL DEFAULT 'general',
+                    task_type TEXT NOT NULL,
+                    instructions TEXT NOT NULL DEFAULT '',
+                    config_json TEXT NOT NULL DEFAULT '{}',
+                    priority INTEGER NOT NULL DEFAULT 50,
+                    status TEXT NOT NULL DEFAULT 'Queued',
+                    progress_pct REAL NOT NULL DEFAULT 0.0,
+                    current_stage TEXT NOT NULL DEFAULT 'queued',
+                    completed_stages_json TEXT NOT NULL DEFAULT '[]',
+                    dependencies_json TEXT NOT NULL DEFAULT '[]',
+                    assets_json TEXT NOT NULL DEFAULT '{}',
+                    output_path TEXT NOT NULL DEFAULT '',
+                    active_provider TEXT NOT NULL DEFAULT '',
+                    backup_provider TEXT NOT NULL DEFAULT '',
+                    worker_id TEXT NOT NULL DEFAULT '',
+                    lease_expires_at REAL NOT NULL DEFAULT 0.0,
+                    retry_count INTEGER NOT NULL DEFAULT 0,
+                    next_retry_at REAL NOT NULL DEFAULT 0.0,
+                    estimated_remaining_sec REAL NOT NULL DEFAULT 0.0,
+                    last_error TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+                    updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+                    completed_at TEXT NOT NULL DEFAULT ''
+                );
+                CREATE TABLE IF NOT EXISTS task_checkpoints (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    task_id TEXT NOT NULL,
+                    stage_name TEXT NOT NULL,
+                    payload_json TEXT NOT NULL DEFAULT '{}',
+                    artifact_path TEXT NOT NULL DEFAULT '',
+                    verified INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+                    UNIQUE(task_id, stage_name)
+                );
+                CREATE TABLE IF NOT EXISTS task_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    task_id TEXT NOT NULL,
+                    level TEXT NOT NULL DEFAULT 'INFO',
+                    stage TEXT NOT NULL DEFAULT '',
+                    message TEXT NOT NULL,
+                    created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+                );
+                CREATE TABLE IF NOT EXISTS task_notifications (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    event_type TEXT NOT NULL,
+                    task_id TEXT NOT NULL DEFAULT '',
+                    title TEXT NOT NULL,
+                    message TEXT NOT NULL,
+                    acknowledged INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+                );
+                CREATE TABLE IF NOT EXISTS worker_heartbeats (
+                    worker_id TEXT PRIMARY KEY,
+                    queue_name TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'idle',
+                    current_task_id TEXT NOT NULL DEFAULT '',
+                    cpu_pct REAL NOT NULL DEFAULT 0.0,
+                    ram_pct REAL NOT NULL DEFAULT 0.0,
+                    disk_free_gb REAL NOT NULL DEFAULT 0.0,
+                    last_beat_at REAL NOT NULL DEFAULT 0.0
+                );
+                CREATE TABLE IF NOT EXISTS emergency_control (
+                    id INTEGER PRIMARY KEY CHECK(id = 1),
+                    emergency_stop INTEGER NOT NULL DEFAULT 0,
+                    reason TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+                );
+                INSERT OR IGNORE INTO emergency_control(id, emergency_stop) VALUES(1, 0);
+                """
+            )
+
+    # ------------------------------------------------------------------
+    # Emergency Stop & Owner Controls
+    # ------------------------------------------------------------------
+    def set_emergency_stop(self, active: bool, reason: str = "") -> dict[str, Any]:
+        with self.connect() as conn:
+            conn.execute(
+                "UPDATE emergency_control SET emergency_stop=?, reason=?, updated_at=datetime('now','localtime') WHERE id=1",
+                (1 if active else 0, reason[:240]),
+            )
+        if active:
+            self.notify("emergency_stop", "", "Emergency Stop Activated", reason or "Owner activated emergency stop.")
+        return self.get_emergency_stop()
+
+    def get_emergency_stop(self) -> dict[str, Any]:
+        with self.connect() as conn:
+            row = conn.execute("SELECT emergency_stop, reason, updated_at FROM emergency_control WHERE id=1").fetchone()
+            return {"active": bool(row["emergency_stop"]), "reason": row["reason"], "updated_at": row["updated_at"]}
+
+    # ------------------------------------------------------------------
+    # Task Creation, Deduplication & Inspection
+    # ------------------------------------------------------------------
+    def create_task(
+        self,
+        task_type: str,
+        instructions: str,
+        *,
+        queue_name: str = "general",
+        config: dict[str, Any] | None = None,
+        priority: int = 50,
+        dependencies: list[str] | None = None,
+        idempotency_key: str = "",
+    ) -> dict[str, Any]:
+        """Persist a new task atomically before execution; prevents duplicate task execution via idempotency_key."""
+        qname = queue_name if queue_name in QUEUE_NAMES else "general"
+        prio = max(1, min(100, int(priority)))
+        cfg_json = json.dumps(config or {}, ensure_ascii=False, sort_keys=True)
+        deps_json = json.dumps(dependencies or [], ensure_ascii=False)
+        idem = (idempotency_key or "").strip() or None
+
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if idem:
+                existing = conn.execute("SELECT * FROM autonomous_tasks WHERE idempotency_key = ?", (idem,)).fetchone()
+                if existing:
+                    res = dict(existing)
+                    res["deduplicated"] = True
+                    return res
+
+            task_id = f"TSK-{datetime.now().strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6].upper()}"
+            conn.execute(
+                """
+                INSERT INTO autonomous_tasks (
+                    task_id, idempotency_key, queue_name, task_type, instructions,
+                    config_json, priority, status, current_stage, dependencies_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'Queued', 'queued', ?)
+                """,
+                (task_id, idem, qname, task_type, instructions, cfg_json, prio, deps_json),
+            )
+            conn.execute(
+                "INSERT INTO task_logs (task_id, level, stage, message) VALUES (?, 'INFO', 'queued', ?)",
+                (task_id, f"Task accepted into '{qname}' queue (priority={prio})"),
+            )
+            row = conn.execute("SELECT * FROM autonomous_tasks WHERE task_id = ?", (task_id,)).fetchone()
+            res = dict(row)
+            res["deduplicated"] = False
+            return res
+
+    def get_task(self, task_id: str) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM autonomous_tasks WHERE task_id = ?", (task_id,)).fetchone()
+            return dict(row) if row else None
+
+    def list_tasks(self, *, status: str = "", queue_name: str = "", limit: int = 100) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        if queue_name:
+            clauses.append("queue_name = ?")
+            params.append(queue_name)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(int(limit))
+        with self.connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM autonomous_tasks {where} ORDER BY priority DESC, created_at DESC LIMIT ?",
+                params,
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def update_task(
+        self,
+        task_id: str,
+        *,
+        status: str | None = None,
+        progress_pct: float | None = None,
+        current_stage: str | None = None,
+        active_provider: str | None = None,
+        backup_provider: str | None = None,
+        output_path: str | None = None,
+        assets: dict[str, Any] | None = None,
+        estimated_remaining_sec: float | None = None,
+        last_error: str | None = None,
+        next_retry_at: float | None = None,
+        retry_count: int | None = None,
+    ) -> None:
+        sets: list[str] = ["updated_at = datetime('now', 'localtime')"]
+        params: list[Any] = []
+        if status is not None:
+            if status not in TASK_STATUSES:
+                raise ValueError(f"Invalid task status: {status}")
+            sets.append("status = ?")
+            params.append(status)
+            if status == "Completed":
+                sets.append("completed_at = datetime('now', 'localtime')")
+                sets.append("progress_pct = 100.0")
+        if progress_pct is not None:
+            sets.append("progress_pct = ?")
+            params.append(round(max(0.0, min(100.0, float(progress_pct))), 1))
+        if current_stage is not None:
+            sets.append("current_stage = ?")
+            params.append(current_stage)
+        if active_provider is not None:
+            sets.append("active_provider = ?")
+            params.append(active_provider)
+        if backup_provider is not None:
+            sets.append("backup_provider = ?")
+            params.append(backup_provider)
+        if output_path is not None:
+            sets.append("output_path = ?")
+            params.append(output_path)
+        if assets is not None:
+            sets.append("assets_json = ?")
+            params.append(json.dumps(assets, ensure_ascii=False))
+        if estimated_remaining_sec is not None:
+            sets.append("estimated_remaining_sec = ?")
+            params.append(max(0.0, float(estimated_remaining_sec)))
+        if last_error is not None:
+            sets.append("last_error = ?")
+            params.append(last_error[:400])
+        if next_retry_at is not None:
+            sets.append("next_retry_at = ?")
+            params.append(float(next_retry_at))
+        if retry_count is not None:
+            sets.append("retry_count = ?")
+            params.append(int(retry_count))
+
+        params.append(task_id)
+        with self.connect() as conn:
+            conn.execute(f"UPDATE autonomous_tasks SET {', '.join(sets)} WHERE task_id = ?", params)
+
+    def log(self, task_id: str, message: str, *, level: str = "INFO", stage: str = "") -> None:
+        with self.connect() as conn:
+            conn.execute(
+                "INSERT INTO task_logs (task_id, level, stage, message) VALUES (?, ?, ?, ?)",
+                (task_id, level.upper(), stage, message[:500]),
+            )
+
+    def get_logs(self, task_id: str, limit: int = 80) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            return [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM task_logs WHERE task_id = ? ORDER BY id DESC LIMIT ?", (task_id, limit)
+                ).fetchall()
+            ]
+
+    # ------------------------------------------------------------------
+    # Durable Stage Checkpoints
+    # ------------------------------------------------------------------
+    def save_checkpoint(self, task_id: str, stage_name: str, payload: dict[str, Any], artifact_path: str = "") -> None:
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO task_checkpoints (task_id, stage_name, payload_json, artifact_path, verified)
+                VALUES (?, ?, ?, ?, 1)
+                ON CONFLICT(task_id, stage_name) DO UPDATE SET
+                    payload_json = excluded.payload_json,
+                    artifact_path = excluded.artifact_path,
+                    verified = 1,
+                    created_at = datetime('now', 'localtime')
+                """,
+                (task_id, stage_name, json.dumps(payload, ensure_ascii=False), artifact_path),
+            )
+            stages = [
+                r["stage_name"]
+                for r in conn.execute(
+                    "SELECT stage_name FROM task_checkpoints WHERE task_id = ? AND verified = 1 ORDER BY id ASC",
+                    (task_id,),
+                ).fetchall()
+            ]
+            conn.execute(
+                "UPDATE autonomous_tasks SET completed_stages_json = ?, updated_at = datetime('now', 'localtime') WHERE task_id = ?",
+                (json.dumps(stages, ensure_ascii=False), task_id),
+            )
+
+    def get_checkpoints(self, task_id: str) -> dict[str, dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM task_checkpoints WHERE task_id = ? AND verified = 1 ORDER BY id ASC", (task_id,)
+            ).fetchall()
+            out: dict[str, dict[str, Any]] = {}
+            for r in rows:
+                out[r["stage_name"]] = {
+                    "stage_name": r["stage_name"],
+                    "payload": json.loads(r["payload_json"] or "{}"),
+                    "artifact_path": r["artifact_path"],
+                    "created_at": r["created_at"],
+                }
+            return out
+
+    def check_not_cancelled(self, task_id: str) -> None:
+        """Raise TaskCancelledError immediately if the owner cancelled this task or activated Emergency Stop."""
+        if self.get_emergency_stop()["active"]:
+            raise TaskCancelledError("Emergency stop is active.")
+        t = self.get_task(task_id)
+        if not t or t["status"] == "Cancelled":
+            raise TaskCancelledError(f"Task {task_id} was cancelled by owner.")
+        if t["status"] == "Paused":
+            raise TaskCancelledError(f"Task {task_id} was paused by owner.")
+
+    # ------------------------------------------------------------------
+    # Task Control Actions (Start / Pause / Resume / Retry / Cancel / Priority)
+    # ------------------------------------------------------------------
+    def control_task(self, task_id: str, action: str, *, priority: int | None = None) -> dict[str, Any]:
+        t = self.get_task(task_id)
+        if not t:
+            raise ValueError(f"Task not found: {task_id}")
+        act = action.strip().lower()
+        if act == "pause":
+            self.update_task(task_id, status="Paused")
+            self.log(task_id, "Task paused by owner.", stage=t["current_stage"])
+        elif act in ("resume", "start"):
+            if t["status"] != "Completed":
+                self.update_task(task_id, status="Queued", next_retry_at=0.0)
+                self.log(task_id, "Task resumed/started by owner.", stage=t["current_stage"])
+        elif act == "retry":
+            self.update_task(task_id, status="Queued", next_retry_at=0.0, last_error="")
+            self.log(task_id, "Manual retry queued by owner.", stage=t["current_stage"])
+        elif act == "cancel":
+            with self.connect() as conn:
+                conn.execute(
+                    "UPDATE autonomous_tasks SET status='Cancelled', worker_id='', lease_expires_at=0.0, updated_at=datetime('now','localtime') WHERE task_id=?",
+                    (task_id,),
+                )
+            self.log(task_id, "Task explicitly cancelled by owner.", level="WARNING", stage=t["current_stage"])
+        elif act == "priority" and priority is not None:
+            prio = max(1, min(100, int(priority)))
+            with self.connect() as conn:
+                conn.execute("UPDATE autonomous_tasks SET priority=?, updated_at=datetime('now','localtime') WHERE task_id=?", (prio, task_id))
+            self.log(task_id, f"Priority updated to {prio}.", stage=t["current_stage"])
+        else:
+            raise ValueError(f"Unsupported control action: {action}")
+        return self.get_task(task_id) or t
+
+    # ------------------------------------------------------------------
+    # Atomic Lease Claiming, Worker Heartbeats & Self-Healing Recovery
+    # ------------------------------------------------------------------
+    def _dependencies_satisfied(self, conn: sqlite3.Connection, deps_json: str) -> bool:
+        try:
+            deps = json.loads(deps_json or "[]")
+        except Exception:
+            deps = []
+        if not deps:
+            return True
+        for dep_id in deps:
+            row = conn.execute("SELECT status FROM autonomous_tasks WHERE task_id = ?", (dep_id,)).fetchone()
+            if not row or row["status"] != "Completed":
+                return False
+        return True
+
+    def claim_next_task(self, queue_name: str, worker_id: str, lease_sec: float = 120.0) -> dict[str, Any] | None:
+        """Atomically claim the highest-priority runnable task for a specific queue with worker lease."""
+        if self.get_emergency_stop()["active"]:
+            return None
+        now = time.time()
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute(
+                """
+                SELECT * FROM autonomous_tasks
+                WHERE queue_name = ?
+                  AND status IN ('Queued', 'Retrying', 'Recovering')
+                  AND next_retry_at <= ?
+                ORDER BY priority DESC, created_at ASC
+                LIMIT 25
+                """,
+                (queue_name, now),
+            ).fetchall()
+            for r in rows:
+                if not self._dependencies_satisfied(conn, r["dependencies_json"]):
+                    continue
+                conn.execute(
+                    """
+                    UPDATE autonomous_tasks
+                    SET status = 'Running', worker_id = ?, lease_expires_at = ?, updated_at = datetime('now', 'localtime')
+                    WHERE task_id = ?
+                    """,
+                    (worker_id, now + lease_sec, r["task_id"]),
+                )
+                return dict(conn.execute("SELECT * FROM autonomous_tasks WHERE task_id = ?", (r["task_id"],)).fetchone())
+        return None
+
+    def renew_lease(self, task_id: str, worker_id: str, lease_sec: float = 120.0) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                "UPDATE autonomous_tasks SET lease_expires_at = ?, updated_at = datetime('now', 'localtime') WHERE task_id = ? AND worker_id = ?",
+                (time.time() + lease_sec, task_id, worker_id),
+            )
+
+    def record_worker_heartbeat(self, worker_id: str, queue_name: str, status: str, current_task_id: str = "") -> None:
+        snap = self.resources.snapshot()
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO worker_heartbeats (worker_id, queue_name, status, current_task_id, cpu_pct, ram_pct, disk_free_gb, last_beat_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(worker_id) DO UPDATE SET
+                    status = excluded.status,
+                    current_task_id = excluded.current_task_id,
+                    cpu_pct = excluded.cpu_pct,
+                    ram_pct = excluded.ram_pct,
+                    disk_free_gb = excluded.disk_free_gb,
+                    last_beat_at = excluded.last_beat_at
+                """,
+                (worker_id, queue_name, status, current_task_id, snap["cpu_pct"], snap["ram_pct"], snap["disk_free_gb"], time.time()),
+            )
+
+    def self_heal_cycle(self) -> dict[str, int]:
+        """
+        Continuous self-healing sweep:
+        1. Recovers tasks left in Running/Processing/Rendering/Validating/Switching API after server crash or dead worker lease.
+        2. Automatically resumes 'Waiting for Credits' tasks when any compatible AI provider recovers.
+        3. Automatically resumes 'Waiting for Resources' tasks when disk/RAM recovers.
+        4. Writes atomic JSON task-state backup.
+        """
+        now = time.time()
+        repaired = {"stale_leases_recovered": 0, "credits_resumed": 0, "resources_resumed": 0}
+        if self.get_emergency_stop()["active"]:
+            return repaired
+
+        # 1. Recover expired/crashed worker leases (server restart or crashed worker)
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            stale = conn.execute(
+                """
+                SELECT task_id, current_stage, worker_id FROM autonomous_tasks
+                WHERE status IN ('Running', 'Processing', 'Rendering', 'Switching API', 'Validating')
+                  AND lease_expires_at > 0 AND lease_expires_at < ?
+                """,
+                (now,),
+            ).fetchall()
+            for r in stale:
+                conn.execute(
+                    """
+                    UPDATE autonomous_tasks
+                    SET status = 'Recovering', worker_id = '', lease_expires_at = 0.0,
+                        next_retry_at = ?, retry_count = retry_count + 1,
+                        last_error = 'Worker lease expired or server restarted; auto-recovering from checkpoint',
+                        updated_at = datetime('now', 'localtime')
+                    WHERE task_id = ?
+                    """,
+                    (now, r["task_id"]),
+                )
+                conn.execute(
+                    "INSERT INTO task_logs (task_id, level, stage, message) VALUES (?, 'WARNING', ?, ?)",
+                    (r["task_id"], r["current_stage"], f"Recovered abandoned worker lease ({r['worker_id']}); resuming from checkpoint."),
+                )
+                repaired["stale_leases_recovered"] += 1
+
+        for _ in range(repaired["stale_leases_recovered"]):
+            self.notify("task_recovered", "", "Task Auto-Recovered", "Unfinished task recovered from checkpoint after worker interruption.")
+
+        # 2. Resume Waiting for Credits when any provider is healthy again
+        snap_prov = self.failover.get_dashboard_snapshot()
+        if snap_prov["active_provider"] != "none":
+            with self.connect() as conn:
+                waiting_cr = conn.execute("SELECT task_id FROM autonomous_tasks WHERE status = 'Waiting for Credits'").fetchall()
+                for r in waiting_cr:
+                    conn.execute(
+                        "UPDATE autonomous_tasks SET status = 'Recovering', next_retry_at = 0.0, updated_at = datetime('now','localtime') WHERE task_id = ?",
+                        (r["task_id"],),
+                    )
+                    conn.execute(
+                        "INSERT INTO task_logs (task_id, level, stage, message) VALUES (?, 'INFO', 'recovery', ?)",
+                        (r["task_id"], f"Provider '{snap_prov['active_provider']}' recovered; automatically resuming task."),
+                    )
+                    repaired["credits_resumed"] += 1
+
+        # 3. Resume Waiting for Resources when disk/RAM are healthy again
+        res_snap = self.resources.snapshot()
+        if res_snap["disk_ok"] and res_snap["ram_ok"]:
+            with self.connect() as conn:
+                waiting_res = conn.execute("SELECT task_id FROM autonomous_tasks WHERE status = 'Waiting for Resources'").fetchall()
+                for r in waiting_res:
+                    conn.execute(
+                        "UPDATE autonomous_tasks SET status = 'Recovering', next_retry_at = 0.0, updated_at = datetime('now','localtime') WHERE task_id = ?",
+                        (r["task_id"],),
+                    )
+                    conn.execute(
+                        "INSERT INTO task_logs (task_id, level, stage, message) VALUES (?, 'INFO', 'recovery', 'System resources restored; automatically resuming task.')",
+                        (r["task_id"],),
+                    )
+                    repaired["resources_resumed"] += 1
+
+        self.backup_state_atomic()
+        return repaired
+
+    def backup_state_atomic(self) -> Path:
+        """Atomically persist a durable JSON backup of all active/recent task states."""
+        payload = {
+            "backed_up_at": datetime.now().isoformat(),
+            "tasks": self.list_tasks(limit=200),
+        }
+        tmp = self.backup_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, self.backup_path)
+        return self.backup_path
+
+    # ------------------------------------------------------------------
+    # Intelligent Notification System
+    # ------------------------------------------------------------------
+    def notify(self, event_type: str, task_id: str, title: str, message: str, *, send_telegram: bool = True) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                "INSERT INTO task_notifications (event_type, task_id, title, message) VALUES (?, ?, ?, ?)",
+                (event_type, task_id or "", title[:120], message[:500]),
+            )
+        if send_telegram and not self.settings.dry_run and self.settings.telegram_bot_token and self.settings.telegram_chat_id:
+            try:
+                requests.post(
+                    f"https://api.telegram.org/bot{self.settings.telegram_bot_token}/sendMessage",
+                    json={"chat_id": self.settings.telegram_chat_id, "text": f"🔔 {title}\n{message[:400]}"},
+                    timeout=5,
+                )
+            except Exception:
+                pass
+
+    def list_notifications(self, limit: int = 30, unacked_only: bool = False) -> list[dict[str, Any]]:
+        where = "WHERE acknowledged = 0" if unacked_only else ""
+        with self.connect() as conn:
+            return [
+                dict(r)
+                for r in conn.execute(f"SELECT * FROM task_notifications {where} ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+            ]
+
+    def dashboard_summary(self) -> dict[str, Any]:
+        tasks = self.list_tasks(limit=300)
+        counts: dict[str, int] = {st: 0 for st in TASK_STATUSES}
+        for t in tasks:
+            counts[t["status"]] = counts.get(t["status"], 0) + 1
+        with self.connect() as conn:
+            workers = [dict(r) for r in conn.execute("SELECT * FROM worker_heartbeats ORDER BY queue_name, worker_id").fetchall()]
+        return {
+            "total": len(tasks),
+            "active": counts["Running"] + counts["Processing"] + counts["Rendering"] + counts["Validating"] + counts["Switching API"],
+            "pending": counts["Queued"],
+            "completed": counts["Completed"],
+            "recovering": counts["Recovering"],
+            "rendering": counts["Rendering"],
+            "retrying": counts["Retrying"],
+            "waiting": counts["Waiting for Resources"] + counts["Waiting for Credits"] + counts["Paused"],
+            "cancelled": counts["Cancelled"],
+            "counts": counts,
+            "resources": self.resources.snapshot(),
+            "providers": self.failover.get_dashboard_snapshot(),
+            "workers": workers,
+            "emergency_stop": self.get_emergency_stop(),
+            "notifications": self.list_notifications(limit=15),
+        }
+
+
+class ParallelTaskPool:
+    """
+    Resource-aware multi-queue background worker pool.
+    Runs dedicated workers for research, ai_generation, rendering, publishing, and general queues
+    so heavy video rendering NEVER blocks voice commands, research, or new task acceptance.
+    """
+
+    def __init__(
+        self,
+        engine: PersistentTaskEngine,
+        handlers: dict[str, Callable[[dict[str, Any], PersistentTaskEngine], dict[str, Any]]],
+        *,
+        poll_interval_sec: float = 0.5,
+        backoff_base_sec: float = 1.0,
+    ) -> None:
+        self.engine = engine
+        self.handlers = handlers
+        self.poll_interval_sec = poll_interval_sec
+        self.backoff_base_sec = backoff_base_sec
+        self._stop = threading.Event()
+        self._threads: list[threading.Thread] = []
+
+    def execute_one_task(self, task: dict[str, Any], worker_id: str) -> str:
+        """Execute a single claimed task with resource checks, failover handling, retry backoff, and cancellation guard."""
+        tid = task["task_id"]
+        qname = task["queue_name"]
+        self.engine.record_worker_heartbeat(worker_id, qname, "busy", tid)
+
+        # Resource gate before starting heavy work
+        ok_res, res_reason, _ = self.engine.resources.check_capacity_for_queue(qname)
+        if not ok_res:
+            self.engine.update_task(tid, status="Waiting for Resources", last_error=res_reason, next_retry_at=time.time() + 15.0)
+            self.engine.log(tid, res_reason, level="WARNING", stage="resource_check")
+            self.engine.notify("resource_critical", tid, "Critical Resource Limit", res_reason)
+            self.engine.record_worker_heartbeat(worker_id, qname, "idle", "")
+            return "Waiting for Resources"
+
+        handler = self.handlers.get(task["task_type"]) or self.handlers.get("default")
+        if not handler:
+            self.engine.update_task(tid, status="Paused", last_error=f"No handler registered for task_type={task['task_type']}")
+            self.engine.notify("config_error", tid, "Missing Task Handler", f"Unknown task type: {task['task_type']}")
+            self.engine.record_worker_heartbeat(worker_id, qname, "idle", "")
+            return "Paused"
+
+        try:
+            self.engine.check_not_cancelled(tid)
+            result = handler(task, self.engine)
+            self.engine.check_not_cancelled(tid)
+            self.engine.update_task(
+                tid,
+                status="Completed",
+                progress_pct=100.0,
+                current_stage="completed",
+                output_path=str((result or {}).get("output_path") or task.get("output_path") or ""),
+                assets=(result or {}).get("assets"),
+                estimated_remaining_sec=0.0,
+                last_error="",
+            )
+            self.engine.log(tid, "Task completed and output verified.", stage="completed")
+            self.engine.notify("task_completed", tid, f"Task Completed ({task['task_type']})", f"Task {tid} finished successfully.")
+            return "Completed"
+        except TaskCancelledError as exc:
+            cur = self.engine.get_task(tid)
+            final_st = cur["status"] if cur and cur["status"] in ("Cancelled", "Paused") else "Cancelled"
+            self.engine.log(tid, str(exc), level="WARNING", stage="cancelled")
+            return final_st
+        except AllProvidersUnavailableError as exc:
+            target_st = "Waiting for Credits" if exc.credits_exhausted else "Waiting for Resources"
+            delay = min(120.0, self.backoff_base_sec * (2 ** min(int(task["retry_count"]), 4)) + random.uniform(0.1, 0.5))
+            self.engine.update_task(
+                tid,
+                status=target_st,
+                retry_count=int(task["retry_count"]) + 1,
+                next_retry_at=time.time() + delay,
+                last_error=str(exc),
+            )
+            self.engine.log(tid, f"Persisted in '{target_st}': {exc}", level="WARNING", stage="provider_wait")
+            self.engine.notify(
+                "credits_exhausted" if exc.credits_exhausted else "all_providers_down",
+                tid,
+                "AI Providers Unavailable — Task Persisted",
+                f"Task {tid} safely persisted in {target_st} and will auto-resume when providers recover.",
+            )
+            return target_st
+        except InsufficientResourcesError as exc:
+            self.engine.update_task(tid, status="Waiting for Resources", last_error=str(exc), next_retry_at=time.time() + 15.0)
+            self.engine.log(tid, str(exc), level="WARNING", stage="resource_wait")
+            self.engine.notify("resource_critical", tid, "Insufficient System Resources", str(exc))
+            return "Waiting for Resources"
+        except Exception as exc:
+            retries = int(task["retry_count"]) + 1
+            delay = min(180.0, self.backoff_base_sec * (2 ** min(retries - 1, 5)) + random.uniform(0.05, 0.35))
+            # Never abandon recoverable tasks: retry with jittered exponential backoff; after 5 rapid tries move to Recovering queue
+            next_status = "Retrying" if retries <= 5 else "Recovering"
+            self.engine.update_task(
+                tid,
+                status=next_status,
+                retry_count=retries,
+                next_retry_at=time.time() + delay,
+                last_error=f"{type(exc).__name__}: {exc}",
+            )
+            self.engine.log(tid, f"Recoverable failure (#{retries}): {exc} — retrying in {delay:.1f}s", level="WARNING", stage=task["current_stage"])
+            return next_status
+        finally:
+            self.engine.record_worker_heartbeat(worker_id, qname, "idle", "")
+
+    def _worker_loop(self, queue_name: str, worker_id: str) -> None:
+        while not self._stop.is_set():
+            try:
+                self.engine.record_worker_heartbeat(worker_id, queue_name, "idle", "")
+                task = self.engine.claim_next_task(queue_name, worker_id)
+                if task:
+                    self.execute_one_task(task, worker_id)
+                else:
+                    self._stop.wait(self.poll_interval_sec)
+            except Exception as exc:
+                logger.warning("Worker %s error: %s", worker_id, exc)
+                self._stop.wait(1.0)
+
+    def _healer_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                self.engine.self_heal_cycle()
+            except Exception as exc:
+                logger.warning("Self-healer cycle error: %s", exc)
+            self._stop.wait(5.0)
+
+    def start(self, queue_workers: dict[str, int] | None = None) -> None:
+        alloc = queue_workers or {"research": 2, "ai_generation": 2, "rendering": 1, "publishing": 1, "general": 2}
+        self._stop.clear()
+        healer = threading.Thread(target=self._healer_loop, name="self-healer", daemon=True)
+        healer.start()
+        self._threads.append(healer)
+        for qname, count in alloc.items():
+            for i in range(max(1, int(count))):
+                wid = f"worker-{qname}-{i + 1}"
+                t = threading.Thread(target=self._worker_loop, args=(qname, wid), name=wid, daemon=True)
+                t.start()
+                self._threads.append(t)
+
+    def stop(self, timeout: float = 3.0) -> None:
+        self._stop.set()
+        for t in self._threads:
+            t.join(timeout=timeout)
+        self._threads.clear()

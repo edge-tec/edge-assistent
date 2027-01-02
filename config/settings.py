@@ -62,8 +62,25 @@ class Settings:
     gemini_api_keys: str = field(default_factory=lambda: os.getenv("GEMINI_API_KEYS", "").strip())
     gemini_model: str = field(default_factory=lambda: os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip())
 
-    # Multi-Provider AI Failover (xAI Grok + Free Open APIs + Zero-Rate-Limit In-House Ollama)
+    # Multi-Provider AI Failover (OpenAI, Anthropic, DeepSeek, xAI Grok, Groq, OpenRouter, Cerebras, Mistral, HF, Ollama, Custom)
     ai_primary_provider: str = field(default_factory=lambda: os.getenv("AI_PRIMARY_PROVIDER", "gemini").strip().lower())
+    ai_provider_priority: str = field(
+        default_factory=lambda: os.getenv(
+            "AI_PROVIDER_PRIORITY",
+            "gemini,openai,anthropic,deepseek,grok,groq,cerebras,openrouter,mistral,huggingface,inhouse_ollama,custom",
+        ).strip()
+    )
+    ai_daily_budget_usd: float = field(default_factory=lambda: float(os.getenv("AI_DAILY_BUDGET_USD", "10.0")))
+    ai_monthly_budget_usd: float = field(default_factory=lambda: float(os.getenv("AI_MONTHLY_BUDGET_USD", "100.0")))
+    openai_api_key: str = field(default_factory=lambda: os.getenv("OPENAI_API_KEY", "").strip())
+    openai_model: str = field(default_factory=lambda: os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip())
+    anthropic_api_key: str = field(default_factory=lambda: os.getenv("ANTHROPIC_API_KEY", "").strip())
+    anthropic_model: str = field(default_factory=lambda: os.getenv("ANTHROPIC_MODEL", "claude-3-5-haiku-latest").strip())
+    deepseek_api_key: str = field(default_factory=lambda: os.getenv("DEEPSEEK_API_KEY", "").strip())
+    deepseek_model: str = field(default_factory=lambda: os.getenv("DEEPSEEK_MODEL", "deepseek-chat").strip())
+    custom_llm_url: str = field(default_factory=lambda: os.getenv("CUSTOM_LLM_URL", "").strip().rstrip("/"))
+    custom_llm_key: str = field(default_factory=lambda: os.getenv("CUSTOM_LLM_KEY", "").strip())
+    custom_llm_model: str = field(default_factory=lambda: os.getenv("CUSTOM_LLM_MODEL", "").strip())
     grok_api_key: str = field(default_factory=lambda: os.getenv("GROK_API_KEY", "").strip())
     grok_model: str = field(default_factory=lambda: os.getenv("GROK_MODEL", "grok-3-mini").strip())
     groq_api_key: str = field(default_factory=lambda: os.getenv("GROQ_API_KEY", "").strip())
