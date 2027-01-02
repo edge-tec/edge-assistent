@@ -121,6 +121,7 @@ MENU_GROUPS = [
     (
         "STUDIO",
         [
+            ("yt_studio", "Autonomous YT Studio", ":material/movie_edit:"),
             ("studio", "Video Studio", ":material/smart_display:"),
             ("skills", "Skill Studio", ":material/school:"),
             ("video_folder", "Video Library", ":material/video_library:"),
@@ -1459,6 +1460,67 @@ if active_page == "settings":
             save_env_settings(updates)
             st.success("✅ সব সেটিংস সেভ হয়েছে এবং রিয়েল-টাইম অ্যাক্টিভ হয়ে গেছে!")
             st.rerun()
+
+
+# ------------------------------------------------------------------------------
+# TAB: Autonomous AI YouTube Studio (24-Stage Production & 16-Folder Workspace)
+# ------------------------------------------------------------------------------
+if active_page == "yt_studio":
+    from modules.youtube_studio_engine import AutonomousYouTubeStudio, PUBLISHING_MODES
+
+    studio_eng = AutonomousYouTubeStudio(settings=settings)
+    st.subheader(":material/movie_edit: Autonomous AI YouTube Studio")
+    st.caption(
+        "End-to-end autonomous YouTube production pipeline: Research (0–100 Opportunity Score) → 10-Part Script → "
+        "Storyboard → Licensed Footage Manifest → Subtitles (SRT/VTT/JSON) → 3 Scored Thumbnails → 3–5 Shorts → "
+        "SEO Metadata → >=90/100 Pre-Publishing QA Gate → 16-Folder Project Workspace."
+    )
+
+    ys_c1, ys_c2 = st.columns([1.1, 1.3])
+    with ys_c1:
+        st.markdown("#### 📺 Channel Profile & Production Launch")
+        with st.form("yt_studio_launch_form"):
+            ys_ch = st.text_input("Channel Name", value="Main Channel")
+            ys_niche = st.text_input("Channel Niche", value=settings.channel_niche)
+            ys_lang = st.selectbox("Content Language", ["Bangla", "English"], index=0 if "bangla" in settings.content_language.lower() else 1)
+            ys_mode = st.selectbox(
+                "Publishing Mode",
+                list(PUBLISHING_MODES),
+                index=1,
+                format_func=lambda m: {"draft": "Draft Mode", "approval_required": "Approval Required Mode", "fully_autonomous": "Fully Autonomous Mode"}.get(m, m),
+            )
+            ys_topic = st.text_input("Video Topic (leave blank for auto-selected opportunity)", placeholder="e.g., How AI Agents Automate Real Estate in Bangladesh")
+            if st.form_submit_button("🚀 Run Autonomous YouTube Studio Pipeline", type="primary", width="stretch"):
+                studio_eng.upsert_channel(channel_name=ys_ch, niche=ys_niche, language=ys_lang, publishing_mode=ys_mode)
+                with st.spinner("Executing full autonomous production pipeline & >=90/100 QA gate..."):
+                    rep = studio_eng.run_project(topic=ys_topic, channel_name=ys_ch, language=ys_lang, publishing_mode=ys_mode)
+                st.success(
+                    f"✅ Project `{rep['project_id']}` -> **{rep['publishing_status']}** | "
+                    f"Opportunity: **{rep['topic_opportunity_score']}/100** | QA Gate: **{rep['final_quality_score']}/100** | "
+                    f"Shorts: **{rep['shorts_generated']}**"
+                )
+                st.caption(f"📁 16-Folder Workspace: `{rep['project_dir']}`")
+                st.rerun()
+
+    with ys_c2:
+        st.markdown("#### 📊 Recent Studio Projects & QA Reports")
+        projs = studio_eng.list_projects(limit=20)
+        if not projs:
+            st.info("No Autonomous YouTube Studio projects yet. Launch your first production on the left.")
+        else:
+            for p in projs:
+                with st.expander(
+                    f"{p['project_id']} · {p['status']} · QA {p['qa_score']}/100 · {p['topic'][:55]}",
+                    expanded=False,
+                ):
+                    st.markdown(f"**Channel:** {p['channel_name']} | **Mode:** `{p['publishing_mode']}` | **Opportunity Score:** `{p['opportunity_score']}/100`")
+                    st.code(p.get("project_dir", ""), language="text")
+                    try:
+                        rep_data = json.loads(p.get("report_json") or "{}")
+                        if rep_data:
+                            st.json(rep_data)
+                    except Exception:
+                        pass
 
 
 # ------------------------------------------------------------------------------

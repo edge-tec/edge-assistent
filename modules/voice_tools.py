@@ -1383,6 +1383,33 @@ class VoiceToolRegistry:
             "pending_tasks": pending_approvals,
         }
 
+    def run_autonomous_youtube_studio_project(
+        self,
+        topic: str = "",
+        channel_name: str = "Main Channel",
+        language: str = "Bangla",
+        publishing_mode: str = "approval_required",
+    ) -> dict[str, Any]:
+        """Execute the Autonomous AI YouTube Studio full workflow (research, script, storyboard, subtitles, 3 thumbnails, Shorts, SEO, >=90/100 QA gate, 16-folder workspace)."""
+        from modules.youtube_studio_engine import AutonomousYouTubeStudio
+        self.triggered_actions.append(f"run_autonomous_youtube_studio_project({(topic or channel_name)[:30]})")
+        return AutonomousYouTubeStudio(self.settings).run_project(
+            topic=topic,
+            channel_name=channel_name,
+            language=language,
+            publishing_mode=publishing_mode,
+        )
+
+    def get_youtube_studio_projects_status(self, channel_name: str = "") -> dict[str, Any]:
+        """List Autonomous YouTube Studio channel profiles and recent production projects with QA scores and workflow statuses."""
+        from modules.youtube_studio_engine import AutonomousYouTubeStudio
+        self.triggered_actions.append("get_youtube_studio_projects_status()")
+        studio = AutonomousYouTubeStudio(self.settings)
+        return {
+            "channels": studio.list_channels(),
+            "projects": studio.list_projects(channel_name=channel_name, limit=15),
+        }
+
     def as_gemini_tools(self) -> list[Any]:
         """Return bound tool functions ready to pass to google-genai GenerateContentConfig(tools=...)."""
         return [
@@ -1438,4 +1465,6 @@ class VoiceToolRegistry:
             self.add_competitor_channel_to_tracker,
             self.distribute_latest_video_multiplatform,
             self.search_and_analyze_lifetime_memory,
+            self.run_autonomous_youtube_studio_project,
+            self.get_youtube_studio_projects_status,
         ]
