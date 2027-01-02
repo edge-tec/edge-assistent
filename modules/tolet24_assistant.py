@@ -553,26 +553,54 @@ def _extract_rental_filters(user_text: str) -> dict[str, Any]:
 
 
 def _format_listing_links_block(listings: list[dict[str, Any]], max_items: int = 6, is_english: bool = False) -> str:
-    """Format verified ToLet24 listings with clickable official links (zero owner PII)."""
+    """Format verified ToLet24 listings with full details & clickable official links (zero owner PII)."""
     lines: list[str] = []
     for idx, it in enumerate(listings[:max_items], 1):
         title = str(it.get("title") or "ToLet24 Listing").strip()
-        area = str(it.get("area") or "").strip()
+        area = str(it.get("area") or it.get("address") or "").strip()
         rent = str(it.get("rent_bdt") or "").strip()
+        bedroom = str(it.get("bedroom") or it.get("bedrooms") or "").strip()
+        tenant = str(it.get("tenant_type") or "").strip()
+        gender = str(it.get("gender") or "").strip()
+        floor = str(it.get("floor") or "").strip()
+        size = str(it.get("size_sqft") or it.get("size") or "").strip()
+        amenities = it.get("amenities") or ""
+        if isinstance(amenities, list):
+            amenities = ", ".join(str(a) for a in amenities[:5] if a)
+        amenities = str(amenities).strip()
         url = str(it.get("url") or "https://tolet24.com").strip()
-        parts = [f"{idx}. {title}"]
+
+        header_parts = [f"{idx}. 🏠 {title}"]
         if area:
-            parts.append(f"📍 {area}")
+            header_parts.append(f"📍 {area}")
         if rent:
-            parts.append(f"💰 {rent} BDT")
-        parts.append(f"🔗 {url}")
-        lines.append(" | ".join(parts[:3]) + f"\n   {parts[-1]}")
+            header_parts.append(f"💰 {rent} টাকা/মাস" if not is_english else f"💰 {rent} BDT/mo")
+
+        detail_parts: list[str] = []
+        if bedroom:
+            detail_parts.append(f"🛏️ {bedroom} বেড" if not is_english else f"🛏️ {bedroom} Bed")
+        if tenant:
+            detail_parts.append(f"👥 {tenant}")
+        if gender and gender.lower() != "any":
+            detail_parts.append(f"👤 {gender}")
+        if floor:
+            detail_parts.append(f"🏢 ফ্লোর: {floor}" if not is_english else f"🏢 Floor: {floor}")
+        if size:
+            detail_parts.append(f"📐 {size} sqft")
+        if amenities:
+            detail_parts.append(f"✨ {amenities[:80]}")
+
+        entry = " | ".join(header_parts)
+        if detail_parts:
+            entry += "\n   " + " · ".join(detail_parts)
+        entry += f"\n   🔗 {url}"
+        lines.append(entry)
     if not lines:
         return ""
     header = (
-        "Here are the matching listings on ToLet24 (click any link to view photos & contact the owner):"
+        "Here are the full matching listing details on ToLet24 (click any link to view photos & contact the owner directly):"
         if is_english
-        else "ToLet24-এ আপনার চাহিদা অনুযায়ী পাওয়া বাসার লিংকসমূহ (ছবি দেখতে ও মালিকের সাথে যোগাযোগ করতে লিংকে ক্লিক করুন):"
+        else "ToLet24-এ আপনার লোকেশন ও বাজেট অনুযায়ী পাওয়া বাসার বিস্তারিত তথ্য ও লিংক (ছবি দেখতে এবং সরাসরি মালিকের সাথে যোগাযোগ করতে লিংকে ক্লিক করুন):"
     )
     return header + "\n" + "\n".join(lines)
 

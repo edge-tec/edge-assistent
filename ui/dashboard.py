@@ -134,6 +134,7 @@ MENU_GROUPS = [
     (
         "INSIGHTS",
         [
+            ("fb_page", "Facebook Page", ":material/thumb_up:"),
             ("intelligence", "YouTube Research", ":material/travel_explore:"),
             ("spy", "Trend Spy & A/B", ":material/trending_up:"),
             ("analytics", "Analytics", ":material/bar_chart:"),
@@ -1458,6 +1459,97 @@ if active_page == "settings":
             save_env_settings(updates)
             st.success("✅ সব সেটিংস সেভ হয়েছে এবং রিয়েল-টাইম অ্যাক্টিভ হয়ে গেছে!")
             st.rerun()
+
+
+# ------------------------------------------------------------------------------
+# TAB: Dedicated Facebook Page Autopilot, Followers, Comments & Messenger Logs
+# ------------------------------------------------------------------------------
+if active_page == "fb_page":
+    from database.community_db import CommunityDB
+    from modules.fb_auto_poller import FacebookAutoPoller
+    from modules.voice_tools import VoiceToolRegistry
+
+    st.subheader(":material/thumb_up: Facebook Page 24/7 Autopilot & Live Monitor")
+    comm_db = CommunityDB(settings.db_path)
+    fb_stats = comm_db.get_facebook_stats()
+    vt = VoiceToolRegistry(settings, db)
+    page_info = vt.get_connected_facebook_page()
+
+    live_sending = bool(not settings.dry_run and settings.fb_page_id and settings.fb_page_access_token)
+    if page_info.get("connected"):
+        st.success(
+            f"✅ কানেক্টেড পেজ: **{page_info.get('page_name', 'ToLet24')}** (ID: `{page_info.get('page_id')}`) · "
+            f"অটো-রিপ্লাই স্ট্যাটাস: **{'🟢 ২৪/৭ লাইভ চালু (প্রতি ১৫ সেকেন্ডে অটো-চেক)' if live_sending else '🟡 Dry Run / টোকেন প্রয়োজন'}**"
+        )
+    else:
+        st.warning(f"ফেসবুক পেজ কানেক্ট করা নেই বা টোকেন চেক করুন: {page_info.get('error', '')}")
+
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("মোট ফলোয়ার (Followers)", f"{int(page_info.get('followers') or 0):,}")
+    m2.metric("মেসেঞ্জার অটো-রিপ্লাই", f"{fb_stats['total_dms_replied']:,}")
+    m3.metric("কমেন্ট অটো-রিপ্লাই", f"{fb_stats['total_comments_replied']:,}")
+    m4.metric("আজকের মোট রিপ্লাই", f"{fb_stats['today_replied']:,}")
+
+    act_c1, act_c2 = st.columns([1.2, 2.8])
+    with act_c1:
+        if st.button("⚡ এখনই পেন্ডিং মেসেজ ও কমেন্ট চেক করুন", type="primary", width="stretch", key="fb_page_poll_now"):
+            with st.spinner("ফেসবুক পেজের নতুন মেসেজ ও কমেন্ট চেক করা হচ্ছে..."):
+                poll_res = FacebookAutoPoller(settings).poll_once()
+            st.success(
+                f"সম্পন্ন: {poll_res.get('dms_replied', 0)}টি মেসেঞ্জার রিপ্লাই, "
+                f"{poll_res.get('comments_replied', 0)}টি কমেন্ট রিপ্লাই "
+                f"(স্কিপড/আগেই রিপ্লাইড: {poll_res.get('skipped', 0)})"
+            )
+            st.rerun()
+    with act_c2:
+        st.caption(
+            "🛡️ ডুপ্লিকেট প্রোটেকশন সক্রিয়: প্রতিটি কমেন্ট ও মেসেজে ঠিক ১ বারই রিপ্লাই দেওয়া হয়; "
+            "একই ইউজারের একাধিক পরপর মেসেজ একসাথে পড়ে ToLet24.com থেকে লোকেশন ও বাজেট অনুযায়ী পূর্ণ বাসার বিবরণ ও লিংক পাঠানো হয়।"
+        )
+
+    st.divider()
+    st.markdown("#### 💬 সেভ করা সব মেসেঞ্জার মেসেজ ও কমেন্ট রিপ্লাই হিস্ট্রি")
+    f_c1, f_c2 = st.columns([1, 2])
+    with f_c1:
+        fb_filter = st.selectbox(
+            "ফিল্টার করুন",
+            options=["all", "dm", "comment"],
+            format_func=lambda x: "সব (মেসেজ + কমেন্ট)" if x == "all" else ("📩 শুধু মেসেঞ্জার মেসেজ" if x == "dm" else "💬 শুধু পেজ কমেন্ট"),
+            key="fb_page_log_filter",
+        )
+    with f_c2:
+        fb_search = st.text_input("খুঁজুন (ইউজার মেসেজ বা রিপ্লাই)", placeholder="যেমন: মিরপুর, উত্তরা, ফ্ল্যাট...", key="fb_page_log_search")
+
+    logs = comm_db.get_recent_logs(
+        limit=200,
+        platform="facebook",
+        interaction_type="" if fb_filter == "all" else fb_filter,
+    )
+    if fb_search.strip():
+        q_low = fb_search.strip().lower()
+        logs = [
+            row for row in logs
+            if q_low in str(row.get("user_text") or "").lower() or q_low in str(row.get("bot_reply") or "").lower()
+        ]
+
+    if not logs:
+        st.info("এখনো কোনো ফেসবুক মেসেজ বা কমেন্ট রিপ্লাই সেভ হয়নি। নতুন মেসেজ বা কমেন্ট এলেই এখানে অটোমেটিক সেভ হবে।")
+    else:
+        for row in logs[:60]:
+            badge = "📩 Messenger DM" if row.get("interaction_type") == "dm" else "💬 Page Comment"
+            with st.expander(f"{badge} · {row.get('replied_at', '')} · {str(row.get('user_text') or '')[:75]}", expanded=False):
+                st.markdown(f"**👤 ইউজার:** {row.get('user_text', '')}")
+                st.markdown(f"**🤖 Edge Assistant রিপ্লাই:**\n\n{row.get('bot_reply', '')}")
+                st.caption(f"ID: `{row.get('external_id', '')}`")
+
+    st.divider()
+    with st.expander("📰 সাম্প্রতিক ফেসবুক পেজ পোস্টসমূহ (Live)", expanded=False):
+        posts_res = vt.read_facebook_page_posts(limit=5)
+        if posts_res.get("ok") and posts_res.get("posts"):
+            for p in posts_res["posts"]:
+                st.markdown(f"- **{p.get('created_time', '')[:16]}** — {str(p.get('message') or '(ছবি/ভিডিও পোস্ট)')[:160]}")
+        else:
+            st.caption(posts_res.get("error") or "কোনো সাম্প্রতিক পোস্ট পাওয়া যায়নি।")
 
 
 # ------------------------------------------------------------------------------

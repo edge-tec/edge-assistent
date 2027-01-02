@@ -90,7 +90,7 @@ class FacebookAutoPoller:
 
     @staticmethod
     def _recent(item, cutoff):
-        stamp = item.get("created_time")
+        stamp = item.get("created_time") or item.get("updated_time")
         if not stamp:
             return False
         try:
@@ -134,7 +134,7 @@ class FacebookAutoPoller:
         # Never send historical replies when connecting a Page for the first time.
         cutoff = time.time() - 86400
         posts = self._items(stats, url=f"{GRAPH}/{page_id}/feed", params={
-            "fields": "id,comments.order(reverse_chronological).limit(50){id,message,from,created_time}",
+            "fields": "id,comments.order(reverse_chronological).limit(50){id,message,from,created_time,comments.limit(20){from}}",
             "limit": 25,
         })
         for post in posts:
@@ -144,6 +144,25 @@ class FacebookAutoPoller:
                     continue
                 if not self._recent(comment, cutoff):
                     break
+                # Strict 1-reply-only guard: if our Page already replied on Facebook, never reply a second time!
+                sub_replies = ((comment.get("comments") or {}).get("data")) or []
+                already_replied_on_fb = any(
+                    str((sr.get("from") or {}).get("id") or "") == page_id
+                    for sr in sub_replies
+                    if isinstance(sr, dict)
+                )
+                cid = str(comment.get("id") or "")
+                if already_replied_on_fb:
+                    if cid and not self.db.is_already_replied(cid):
+                        self.db.log_interaction(
+                            platform="facebook",
+                            interaction_type="comment",
+                            external_id=cid,
+                            user_text=str(comment.get("message") or "")[:300],
+                            bot_reply="(Already replied on Facebook Page)",
+                        )
+                    stats["skipped"] += 1
+                    continue
                 self._handle("comment", comment, stats)
 
         conversations = self._items(stats, url=f"{GRAPH}/{page_id}/conversations", params={
@@ -159,7 +178,12 @@ class FacebookAutoPoller:
                     break
                 if not self._recent(message, cutoff):
                     break
+                mid = str(message.get("id") or "")
+                if mid and self.db.is_already_replied(mid):
+                    break
                 pending.append(message)
+            if not pending:
+                continue
             for message in reversed(pending):
                 self._handle("dm", message, stats)
         if stats["errors"]:

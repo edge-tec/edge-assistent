@@ -123,6 +123,49 @@ class CommunityDB:
             )
             return int(cur.lastrowid) if cur.lastrowid else None
 
+    def get_recent_logs(
+        self,
+        limit: int = 100,
+        platform: str = "",
+        interaction_type: str = "",
+    ) -> list[dict[str, Any]]:
+        """Return recent saved interaction logs (comments & Messenger DMs) newest first."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if platform:
+            clauses.append("platform = ?")
+            params.append(platform)
+        if interaction_type:
+            clauses.append("interaction_type = ?")
+            params.append(interaction_type)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(int(limit))
+        with self.connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM interaction_logs {where} ORDER BY id DESC LIMIT ?",
+                params,
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_facebook_stats(self) -> dict[str, int]:
+        """Return aggregate counts of saved Facebook comments & Messenger DMs."""
+        with self.connect() as conn:
+            total_comments = conn.execute(
+                "SELECT COUNT(*) FROM interaction_logs WHERE platform = 'facebook' AND interaction_type = 'comment'"
+            ).fetchone()[0]
+            total_dms = conn.execute(
+                "SELECT COUNT(*) FROM interaction_logs WHERE platform = 'facebook' AND interaction_type = 'dm'"
+            ).fetchone()[0]
+            today_total = conn.execute(
+                "SELECT COUNT(*) FROM interaction_logs WHERE platform = 'facebook' AND date(replied_at) = date('now', 'localtime')"
+            ).fetchone()[0]
+            return {
+                "total_comments_replied": int(total_comments),
+                "total_dms_replied": int(total_dms),
+                "total_interactions": int(total_comments + total_dms),
+                "today_replied": int(today_total),
+            }
+
     def get_pending_suggestions(self, min_score: int = 6, limit: int = 20) -> list[dict[str, Any]]:
         """Return pending viewer suggestions with priority_score >= min_score ordered highest first."""
         with self.connect() as conn:
