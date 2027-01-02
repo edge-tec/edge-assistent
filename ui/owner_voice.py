@@ -90,15 +90,20 @@ def render_owner(cfg):
     on = owner_voice.enabled(cfg)
     if not on:
         st.session_state.pop("report_shortcuts",None)
-    with st.expander("কণ্ঠ সুরক্ষা · " + ("চালু" if on else "সেটআপ করুন"), icon=":material/record_voice_over:"):
-        st.caption("প্রতি বক্তব্য আগে এই কম্পিউটারে যাচাই হয়। কণ্ঠ না মিললে শুধু ওই বক্তব্যের জন্য আপনার PIN লাগবে। লাইভ কলও যাচাইসহ Hands-Free মোডে চলবে।")
-        st.warning("একই রকম কণ্ঠ বা রেকর্ড করা কথা ভুল করে মিলে যেতে পারে। বেশি সুরক্ষার জন্য প্রতিবার PIN বেছে নিন। টাইপ করা চ্যাটে এই লক প্রযোজ্য নয়।")
+    with st.expander("ঐচ্ছিক ভয়েস প্রোফাইল · " + ("চালু" if on else "সেটআপ করুন"), icon=":material/record_voice_over:"):
+        st.caption("প্রোফাইল পরিচালনা ও আলাদা অফলাইন ভয়েস পরীক্ষার জন্য এই সেটিংস। লগইন করা সেশনে ভয়েস কমান্ডের জন্য PIN লাগবে না।")
+        st.warning("লগইন করা অবস্থায় মাইক্রোফোনে অন্য কারও কথা থেকেও কাজ শুরু হতে পারে।")
         try:
             if on:
                 _owner_controls(cfg)
                 sample = record_voice("owner_test")
                 if st.button("শুধু কণ্ঠের মিল পরীক্ষা",disabled=sample is None):
-                    if owner_voice.matches(cfg,sample.getvalue()):
+                    report = owner_voice.match_report(cfg, sample.getvalue())
+                    st.caption(f"Similarity {report['similarity']:.3f} / 0.900 · "
+                               f"Original {report['baseline']:.3f} / 0.860 · "
+                               f"Mean {report['mean']:.3f} / {report['floor']:.3f} · "
+                               f"Weakest {report['weakest']:.3f} / 0.800 · {report['windows']} windows")
+                    if report["matched"]:
                         st.success("নিবন্ধিত কণ্ঠের সঙ্গে মিল পাওয়া গেছে।")
                     else:
                         st.info("যথেষ্ট মিল নেই। এই কণ্ঠে PIN লাগবে।")
@@ -168,6 +173,15 @@ def render_personal(cfg):
                 st.info(guest_answer(text))
             except (RuntimeError,ValueError) as exc:
                 st.error(str(exc))
+    with st.expander("ব্যক্তিগত মেমোরি অনুসন্ধান"):
+        from modules.memory_store import AssistantMemoryStore
+        query = st.text_input("নাম, পছন্দ বা বিষয় লিখুন", key="personal_search")
+        if query.strip():
+            facts = AssistantMemoryStore(cfg.db_path).search(query)
+            if facts:
+                st.dataframe(facts, hide_index=True)
+            else:
+                st.info("কোনো মিল পাওয়া যায়নি।")
     with st.expander("ব্যক্তিগত শব্দভান্ডার"):
         state = AssistantState(cfg.db_path)
         st.caption("প্রতি লাইনে একটি নাম বা আঞ্চলিক শব্দ লিখুন। সেভ করা শব্দ AI-এর অনলাইন নির্দেশনায় যাবে। গোপন তথ্য দেবেন না।")

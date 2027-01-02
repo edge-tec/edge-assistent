@@ -128,7 +128,7 @@ def _handle_claimed_event(active_cfg, active_db, owner, interaction_type, extern
         t24_res = t24.reply(
             user_text=user_text,
             interaction_type=interaction_type,
-            author=author,
+            author="User",
         )
         analysis = AIResponseResult(
             should_reply=bool(t24_res.get("should_reply")),
@@ -147,7 +147,7 @@ def _handle_claimed_event(active_cfg, active_db, owner, interaction_type, extern
             user_text=user_text,
             platform="facebook",
             interaction_type=interaction_type,
-            author=author,
+            author="User",
         )
 
     suggestion_id: int | None = None
@@ -236,6 +236,18 @@ def verify_webhook(
     raise HTTPException(status_code=403, detail="Invalid verification token.")
 
 
+def _events(value: Any) -> list[dict]:
+    if not isinstance(value, list) or not all(isinstance(item, dict) for item in value):
+        raise HTTPException(status_code=400, detail="Expected a list of webhook events.")
+    return value
+
+
+def _event_object(value: Any) -> dict:
+    if not isinstance(value, dict):
+        raise HTTPException(status_code=400, detail="Expected a webhook object.")
+    return value
+
+
 @app.post("/webhook")
 async def receive_webhook(
     request: Request,
@@ -246,21 +258,24 @@ async def receive_webhook(
     raw_body = await request.body()
     settings = live_settings()
     _verify_meta_signature(raw_body, x_hub_signature_256, settings)
-    payload: dict[str, Any] = await request.json()
+    try:
+        payload = _event_object(await request.json())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid webhook JSON.") from exc
 
     queued = 0
-    for entry in payload.get("entry", []):
+    for entry in _events(payload.get("entry", [])):
         if settings.fb_page_id and entry.get("id") and str(entry["id"]) != settings.fb_page_id:
             continue
         # 1. Page feed comments (verb == "add")
-        for change in entry.get("changes", []):
+        for change in _events(entry.get("changes", [])):
             if change.get("field") != "feed":
                 continue
-            val = change.get("value") or {}
+            val = _event_object(change.get("value") or {})
             if val.get("item") != "comment" or val.get("verb") != "add":
                 continue
 
-            sender = val.get("from") or {}
+            sender = _event_object(val.get("from") or {})
             sender_id = str(sender.get("id") or "")
             if settings.fb_page_id and sender_id == settings.fb_page_id:
                 continue  # Ignore self-comments from our own Page
@@ -279,9 +294,9 @@ async def receive_webhook(
                 queued += 1
 
         # 2. Messenger DMs
-        for msg_event in entry.get("messaging", []):
-            sender_id = str((msg_event.get("sender") or {}).get("id") or "")
-            msg = msg_event.get("message") or {}
+        for msg_event in _events(entry.get("messaging", [])):
+            sender_id = str((_event_object(msg_event.get("sender") or {})).get("id") or "")
+            msg = _event_object(msg_event.get("message") or {})
             if msg.get("is_echo") or not sender_id or (settings.fb_page_id and sender_id == settings.fb_page_id):
                 continue  # Ignore echoes and self-messages
 

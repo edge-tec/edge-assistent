@@ -7,7 +7,7 @@ def require_admin():
         st.session_state["_admin"] = "local-dev"
         return
     token = st.session_state.get("_admin")
-    if access.allowed(token):
+    if access.allowed(token,"password_session"):
         if st.sidebar.button("Sign out", key="admin_logout"):
             access.revoke(token)
             st.session_state.clear()

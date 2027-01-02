@@ -1,6 +1,7 @@
 """Offline Facebook delivery, verification and failover regression tests."""
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+import logging
 import os
 from pathlib import Path
 import tempfile
@@ -40,6 +41,13 @@ class FacebookReliability(unittest.TestCase):
         return process_facebook_event("dm", "event", "viewer", "question", "user",
                                       self.cfg, CommunityDB(self.cfg.db_path), self.responder, False)
 
+    def test_access_log_redacts_query(self):
+        record = logging.LogRecord("uvicorn.access", logging.INFO, "", 0,
+            '%s - "%s %s HTTP/%s" %d',
+            ("client", "GET", "/webhook?hub.verify_token=test&code=private", "1.1", 200), None)
+        logging.getLogger("uvicorn.access").filter(record)
+        self.assertEqual(record.getMessage(), 'client - "GET /webhook HTTP/1.1" 200')
+
     def test_concurrent_and_replayed(self):
         entered, finish = threading.Event(), threading.Event()
         def send(*args, **kwargs):
@@ -57,6 +65,7 @@ class FacebookReliability(unittest.TestCase):
             self.assertEqual(self.dm()["status"], "skipped")
             post.assert_called_once()
             self.responder.analyze.assert_called_once()
+            self.assertEqual(self.responder.analyze.call_args.kwargs["author"], "User")
 
     def test_no_retry_after_ambiguous_send(self):
         with patch("requests.post", side_effect=TimeoutError) as post:

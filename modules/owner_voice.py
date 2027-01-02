@@ -150,18 +150,35 @@ def confirm(cfg, pin, remove=False, *, strict=None, restore=False):
                 _invalidate_pending(db)
 
 
-def matches(cfg, blob):
+def match_report(cfg, blob):
     if not ready(cfg):
         raise OwnerRequired("কণ্ঠের প্রোফাইল যাচাই করা যায়নি।")
     with closing(sqlite3.connect(_path(cfg))) as db:
         raw,floor = db.execute("SELECT center,floor FROM owner WHERE id=1").fetchone()
+        original = raw
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='baseline'").fetchone():
+            row = db.execute("SELECT center FROM baseline WHERE id=1").fetchone()
+            if not row or not _valid_center(row[0]):
+                raise OwnerRequired("মূল প্রোফাইল যাচাই করা যায়নি।")
+            original = row[0]
     center = np.frombuffer(raw,"<f4")
     parts = embeddings(blob)
     # Require both a strong overall match and consistency across windows.
     if speaker_change(parts):
         raise OwnerRequired("একাধিক কণ্ঠের সম্ভাবনা। একা কথা বলুন।")
     scores = parts @ center
-    return bool(unit(parts.mean(0))@center >= .90 and scores.mean() >= floor and scores.min() >= .80)
+    candidate = unit(parts.mean(0))
+    overall = float(candidate @ center)
+    baseline = float(candidate @ np.frombuffer(original, "<f4"))
+    mean, weakest = float(scores.mean()), float(scores.min())
+    return {"matched": overall >= .90 and baseline >= .86 and mean >= floor and weakest >= .80,
+            "baseline": baseline,
+            "similarity": overall, "mean": mean, "floor": float(floor),
+            "weakest": weakest, "windows": len(scores)}
+
+
+def matches(cfg, blob):
+    return match_report(cfg, blob)["matched"]
 
 
 def authorize(cfg, blob, pin=""):

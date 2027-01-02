@@ -59,10 +59,20 @@ def monitor(ops):
                 with st.expander("Facebook delivery review · latest 50"):
                     st.dataframe([{"Event ID": row[0], "Server time": datetime.fromtimestamp(row[1]).isoformat()}
                                   for row in held], hide_index=True, width="stretch")
+    from modules.proactive_engine import ProactiveEngine
+    engine = ProactiveEngine(ops.cfg)
+    alerts = engine.list_alerts(limit=30)
+    with st.expander(f"Active alerts · {len(alerts)} shown", expanded=bool(alerts)):
+        st.caption("Automatic checks every minute · Telegram requires HEALTH_TELEGRAM=true, live mode and Telegram credentials.")
+        for item in alerts:
+            st.text(f"{item['created_at']} · {item['title']} — {item['message']}")
+            if st.button("Acknowledge", key=f"ops_ack_{item['id']}"):
+                engine.acknowledge_alert(item["id"])
+                st.rerun()
     st.write("Queue",health["queue"])
     rows = ops.jobs()
     if rows:
-        st.dataframe([{k:r[k] for k in ("id","kind","topic","status","tries","error","dry")} for r in rows],
+        st.dataframe([{k:r[k] for k in ("id","kind","topic","status","stage","project","tries","error","dry")} for r in rows],
                      hide_index=True,width="stretch")
     st.markdown("#### Gemini usage")
     days = st.selectbox("Period in days",[1,7,30],index=2)
@@ -107,9 +117,17 @@ def render_operations(settings):
         rows = ops.jobs(200)
         if rows:
             job = st.selectbox("Inspect job",rows,format_func=lambda j:f"#{j['id']} · {j['kind']} · {j['status']}")
+            if job["kind"] == "studio" and job["status"] == "review":
+                st.warning("Check the connected YouTube channel for this upload before resolving.")
+                decision = st.selectbox("Upload verification", ["Pending","Confirmed uploaded","Confirmed absent"])
+                if st.button("Resolve without uploading", disabled=decision=="Pending"):
+                    ops.resolve_studio_review(job["id"], decision=="Confirmed uploaded")
+                    st.rerun()
+            if job["status"] == "retry":
+                st.caption("Next retry · " + datetime.fromtimestamp(job["due"]).isoformat(timespec="seconds"))
             if job["result"]:
                 st.code(job["result"],language=None)
-            if job["status"] in ("queued","retry","failed") and job["kind"]!="publish":
+            if job["status"] in ("queued","retry","failed") and job["kind"] not in ("publish","activity"):
                 action = "retry" if job["status"]=="failed" else "cancel"
                 if st.button(action.title()+" selected job"):
                     ops.action(job["id"],action)

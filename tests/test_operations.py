@@ -27,6 +27,70 @@ class OperationsTest(unittest.TestCase):
             change.start()
             self.addCleanup(change.stop)
 
+    def test_incident_deduplication_and_reopening(self):
+        from modules.proactive_engine import ProactiveEngine
+        engine = ProactiveEngine(self.cfg)
+        for _ in range(2):
+            self.ops.check_incidents({"Disk": "Low disk"})
+        alerts = engine.list_alerts()
+        self.assertEqual(len(alerts), 1)
+        self.ops.check_incidents({"Disk": None})
+        self.assertFalse(engine.list_alerts())
+        self.ops.check_incidents({"Disk": "Low disk"})
+        self.assertNotEqual(engine.list_alerts()[0]["id"], alerts[0]["id"])
+
+    def test_scheduled_upload_starts_private(self):
+        from modules.publisher import PlatformPublisher
+        self.cfg.youtube_token_file = self.root / "token"
+        self.cfg.youtube_token_file.touch()
+        self.cfg.dry_run = False
+        script = SimpleNamespace(title="title", description="description", hashtags=[], tags=[])
+        when = "2099-01-01T12:00:00Z"
+        with patch("google.oauth2.credentials.Credentials.from_authorized_user_file"), patch(
+                "googleapiclient.discovery.build") as build, patch("googleapiclient.http.MediaFileUpload"):
+            insert = build.return_value.videos.return_value.insert
+            insert.return_value.execute.return_value = {"id":"scheduled-id"}
+            pub = PlatformPublisher(self.cfg, None)
+            self.assertEqual(pub.upload_youtube(script, self.root/"test.mp4", publish_at=when), "scheduled-id")
+            status = insert.call_args.kwargs["body"]["status"]
+            self.assertEqual((status["privacyStatus"],status["publishAt"]),("private",when))
+
+    def test_studio_job_recovery_and_dedup(self):
+        jid = self.ops.enqueue_studio(niche="Robotics")
+        self.assertEqual(jid, self.ops.enqueue_studio(niche="Robotics"))
+        with patch("config.settings.live_settings",return_value=self.cfg), patch(
+                "modules.youtube_studio_engine.AutonomousYouTubeStudio.run_project", autospec=True) as run:
+            run.side_effect = TimeoutError
+            self.ops.process_one(self.ops.execute)
+            self.assertEqual(self.ops.jobs()[0]["status"], "retry")
+            with self.ops.db() as db:
+                db.execute("UPDATE ops_jobs SET due=0")
+            def success(studio, **options):
+                self.assertEqual(options["niche"], "Robotics")
+                studio.on_stage("project-1","RENDERING")
+                return {"publishing_status":"READY_TO_PUBLISH", "final_video_file":"test.mp4"}
+            run.side_effect = success
+            self.ops.process_one(self.ops.execute)
+            job = self.ops.jobs()[0]
+            self.assertEqual((job["status"], job["tries"], job["project"]), ("done",2,"project-1"))
+
+    def test_studio_upload_interrupted_held_for_review(self):
+        self.cfg.dry_run = False
+        self.cfg.youtube_channel_id = "test"
+        self.cfg.youtube_token_file = self.root / "token"
+        self.cfg.youtube_token_file.touch()
+        self.ops.enqueue_studio("science", publishing_mode="fully_autonomous")
+        def interrupted(studio, **kwargs):
+            studio.on_stage("test-project","UPLOADING")
+            raise TimeoutError
+        with patch("config.settings.live_settings",return_value=self.cfg), patch(
+                "modules.youtube_studio_engine.AutonomousYouTubeStudio.run_project", autospec=True,
+                side_effect=interrupted):
+            self.ops.process_one(self.ops.execute)
+            self.ops.recover()
+            self.assertEqual(self.ops.jobs()[0]["status"], "review")
+            self.assertIsNone(self.ops.claim())
+
     def enroll(self):
         self.password = "test-admin-only"
         seed = os.urandom(20)

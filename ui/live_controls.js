@@ -111,7 +111,7 @@ async function probe() {
 }
 window.addEventListener("offline",()=>{probeEpoch++;loseConnection();});
 window.addEventListener("online",probe);
-window.addEventListener("pagehide",()=>{disableWake();stopLiveMode();clearTimeout(probeTimer);});
+window.addEventListener("pagehide",()=>{disableWake();stopLiveMode();stopGeminiLiveCall();clearTimeout(probeTimer);});
 window.addEventListener("pageshow",probe);
 
 async function changeContext(clear) {

@@ -1,0 +1,19 @@
+name: EdgeVoice
+targets:
+  EdgeVoice:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources: [EdgeVoice]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.edgetec.voice
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+    info:
+      path: EdgeVoice/Info.plist
+      properties:
+        NSMicrophoneUsageDescription: Use the microphone during an active assistant call, including on the lock screen.
+        UIBackgroundModes: [audio]
+        UILaunchScreen: {}
+        CFBundleDisplayName: Edge Voice

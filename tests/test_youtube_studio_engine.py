@@ -52,7 +52,7 @@ class AutonomousYouTubeStudioTests(unittest.TestCase):
             render_media=True,
             allow_network=False,
         )
-        self.assertEqual(rep["publishing_status"], "READY_TO_PUBLISH")
+        self.assertEqual(rep["publishing_status"], "PREVIEW")
         self.assertGreaterEqual(rep["final_quality_score"], 90.0)
 
         pdir = Path(rep["project_dir"])
@@ -80,7 +80,7 @@ class AutonomousYouTubeStudioTests(unittest.TestCase):
         self.assertTrue(qa_data["passed"])
         self.assertGreaterEqual(qa_data["overall_score"], 90.0)
 
-    def test_fully_autonomous_mode_uploads_to_youtube_when_authorized(self) -> None:
+    def test_silent_preview_without_channel_clearance_never_uploads(self) -> None:
         tok = self.root / "yt_token.json"
         tok.write_text("{}", encoding="utf-8")
         live_cfg = Settings(
@@ -100,10 +100,11 @@ class AutonomousYouTubeStudioTests(unittest.TestCase):
                 render_media=True,
                 allow_network=False,
             )
-        mock_up.assert_called_once()
-        self.assertEqual(rep["publishing_status"], "PUBLISHED")
-        self.assertEqual(rep["youtube_video_id"], "YT_AUTO_999")
-        self.assertEqual(rep["published_url"], "https://youtu.be/YT_AUTO_999")
+        mock_up.assert_not_called()
+        self.assertEqual(rep["publishing_status"], "BLOCKED")
+        self.assertFalse(rep["youtube_video_id"])
+        self.assertFalse(rep["published_url"])
+        self.assertEqual(rep["copyright_verification_status"], "unverified")
 
     def test_voice_tools_register_autonomous_youtube_studio(self) -> None:
         vt = VoiceToolRegistry(self.settings, VideoBrainDB(self.db_path))
@@ -127,7 +128,7 @@ class AutonomousYouTubeStudioTests(unittest.TestCase):
         )
         resumed = self.studio.resume_project(rep["project_id"], allow_network=False)
         self.assertEqual(resumed["channel_name"], "Resume Test Channel")
-        self.assertEqual(resumed["publishing_status"], "READY_TO_PUBLISH")
+        self.assertEqual(resumed["publishing_status"], "PREVIEW")
 
 
 if __name__ == "__main__":

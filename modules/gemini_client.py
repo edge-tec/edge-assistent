@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import TypeVar
+from typing import Callable, TypeVar
 
 from google import genai
 from modules.meter import measured
@@ -87,6 +87,9 @@ class GeminiBrain:
         system_instruction: str | None = None,
         temperature: float = 0.7,
         max_retries: int = 2,
+        *,
+        before_request: Callable[[], None] | None = None,
+        switch_on_quota: bool = False,
     ) -> T:
         """Call Gemini with Pydantic JSON schema enforcement, automatic retries, 404 fallback, and multi-key rotation."""
         models = model_chain(self._model)
@@ -104,7 +107,13 @@ class GeminiBrain:
                 if rotate_to_next_key:
                     break
                 for attempt in range(1, max_retries + 1):
+                    # Budget/stop callbacks must propagate, never trigger a model retry.
+                    wait = gemini_limits.remaining(quota_key, model_name, path=self._db_path) if before_request else 0
+                    if before_request and not wait:
+                        before_request()
                     try:
+                        if wait:
+                            raise gemini_limits.RateLimited(wait)
                         config_kwargs: dict = {
                             "response_mime_type": "application/json",
                             "response_json_schema": schema.model_json_schema(),
@@ -144,9 +153,11 @@ class GeminiBrain:
                                 logger.info("Gemini key #%d rate-limited; auto-rotating to key #%d", key_idx + 1, key_idx + 2)
                                 rotate_to_next_key = True
                                 break
-                            if quota_failures >= 2:
+                            if switch_on_quota or quota_failures >= 2:
                                 raise
                             break
+                        if switch_on_quota and cause in ("http_402","http_403","http_401","connection","timeout"):
+                            raise RuntimeError(f"Gemini unavailable ({cause})") from None
                         if cause in ("http_401", "http_403"):
                             if has_next_key:
                                 logger.info("Gemini key #%d rejected (%s); auto-rotating to key #%d", key_idx + 1, cause, key_idx + 2)

@@ -392,6 +392,15 @@ class WeeklyReportEngine:
         if send_telegram:
             report["telegram_result"] = self.send_report_to_telegram(report)
 
+        from modules.video_providers import active_job
+        if active_job.get() is None:
+            from modules.operations import Ops
+            delivery = (report.get("telegram_result") or {}).get("status","generated")
+            try:
+                Ops(self.settings).activity("weekly report",delivery,file=str(report.get("pdf_path","")),
+                                            error="Telegram delivery" if delivery=="error" else "")
+            except Exception as exc:
+                logger.warning("Report history unavailable (%s)",type(exc).__name__)
         return report
 
     def send_report_to_telegram(self, report: dict[str, Any]) -> dict[str, Any]:

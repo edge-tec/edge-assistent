@@ -225,11 +225,24 @@ def live_settings() -> Settings:
     return Settings()
 
 
+class _AccessPathFilter(logging.Filter):
+    """Keep verification tokens and OAuth codes out of Uvicorn HTTP access logs."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        if isinstance(args, tuple) and len(args) == 5 and isinstance(args[2], str):
+            record.args = (*args[:2], args[2].partition("?")[0], *args[3:])
+        return True
+
+
 def setup_logging(settings: Settings | None = None) -> logging.Logger:
     """Configure root logging with rotating file handler (logs/app.log) and console output."""
     cfg = settings or Settings()
     cfg.ensure_dirs()
 
+    access = logging.getLogger("uvicorn.access")
+    if not any(isinstance(f, _AccessPathFilter) for f in access.filters):
+        access.addFilter(_AccessPathFilter())
     root = logging.getLogger()
     if root.handlers:
         return root

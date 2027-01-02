@@ -4,11 +4,11 @@
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 PROJECT_DIR=/opt/ai-growth-engine
 
-# 1. Daily Short Form Video (08:00 AM): Analytics -> Feedback Loop -> Topic Hunt -> Render -> Publish
-0 8 * * * cd $PROJECT_DIR && /usr/bin/flock -n /tmp/growth_daily.lock $PROJECT_DIR/.venv/bin/python $PROJECT_DIR/main_pipeline.py --mode daily --format short >> $PROJECT_DIR/logs/cron_daily.log 2>&1
+# 1. Queue a daily short at 08:00. Run worker.py continuously. Analytics and comments run separately.
+0 8 * * * cd $PROJECT_DIR && /usr/bin/flock -n /tmp/growth_daily.lock $PROJECT_DIR/.venv/bin/python $PROJECT_DIR/main_pipeline.py --mode daily --queue --format short >> $PROJECT_DIR/logs/cron_daily.log 2>&1
 
 # 2. Weekly Long Form Video (Sundays at 10:00 AM)
-0 10 * * 0 cd $PROJECT_DIR && /usr/bin/flock -n /tmp/growth_long.lock $PROJECT_DIR/.venv/bin/python $PROJECT_DIR/main_pipeline.py --mode daily --format long >> $PROJECT_DIR/logs/cron_long.log 2>&1
+0 10 * * 0 cd $PROJECT_DIR && /usr/bin/flock -n /tmp/growth_long.lock $PROJECT_DIR/.venv/bin/python $PROJECT_DIR/main_pipeline.py --mode daily --queue --format long >> $PROJECT_DIR/logs/cron_long.log 2>&1
 
 # 3. Poll YouTube Comments & Mine Viewer Suggestions (Every 10 minutes)
 */10 * * * * cd $PROJECT_DIR && /usr/bin/flock -n /tmp/yt_poller.lock $PROJECT_DIR/.venv/bin/python $PROJECT_DIR/modules/yt_comment_poller.py >> $PROJECT_DIR/logs/yt_poller.log 2>&1

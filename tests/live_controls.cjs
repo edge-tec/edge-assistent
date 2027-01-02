@@ -24,7 +24,7 @@ const browser = {
   localStorage:{getItem(){return "light"}},
   SpeechRecognition:class {start(){} abort(){}},
   AudioContext:Context,MediaRecorder:Recorder,
-  navigator:{userAgent:"mock",mediaDevices:{getUserMedia:async()=>({getTracks:()=>[]})}},
+  navigator:{userAgent:"mock",mediaDevices:{getUserMedia:async()=>{const track={enabled:true,stop(){this.enabled=false}};return {getTracks:()=>[track],getAudioTracks:()=>[track]}}}},
   matchMedia:()=>({matches:false}),addEventListener:(key,fn)=>handlers[key]=fn,
   document:{getElementById:id=>nodes[id]??=element(),querySelector:element,
             createElement:element,addEventListener(){},body:element()},
@@ -52,6 +52,29 @@ const run = vm.runInNewContext(js+'\n(async()=>{'+`
   assert.equal(wake,null);
   assert.ok(liveMode,statusEl.textContent);
   assert.equal(mediaRecorder.state,"recording");
+  const controls={};
+  window.MediaMetadata=class{};
+  navigator.audioSession={type:"auto"};
+  navigator.mediaSession={setActionHandler:(k,fn)=>controls[k]=fn};
+  await acquireVoiceKeepAlive("test");
+  assert.equal(navigator.audioSession.type,"play-and-record");
+  let resumed=0;
+  audioCtx.state="interrupted";
+  audioCtx.resume=async()=>{resumed++;audioCtx.state="running"};
+  document.hidden=true;
+  recoverMobileAudio();
+  controls.pause();
+  assert.equal(micMuted,false);
+  assert.equal(resumed,1);
+  toggleMicMute();
+  document.hidden=false;
+  controls.play();
+  assert.equal(micMuted,true);
+  assert.equal(micStream.getAudioTracks()[0].enabled,false);
+  beginListeningTurn();
+  assert.equal(mediaRecorder,null);
+  toggleMicMute();
+  assert.equal(micStream.getAudioTracks()[0].enabled,true);
   speechDetected = true;
   audioChunks = ["recorded"];
   loseConnection();
@@ -67,6 +90,26 @@ const run = vm.runInNewContext(js+'\n(async()=>{'+`
   stopLiveMode();
   assert.equal(liveMode,false);
   assert.equal(micStream,null);
+  assert.equal(navigator.audioSession.type,"auto");
+  assert.equal(controls.stop,null);
+  recoverMobileAudio();
+  assert.equal(liveMode,false);
+  geminiLiveActive=true;
+  micMuted=true;
+  stopGeminiLiveCall("reconnect",true);
+  assert.equal(micMuted,true);
+  stopGeminiLiveCall();
+  assert.equal(micMuted,false);
+  let grantMic, stopped=false;
+  navigator.mediaDevices.getUserMedia=()=>new Promise(resolve=>{grantMic=resolve});
+  const pending=startGeminiLiveCall();
+  assert.equal(liveOpening,true);
+  await startGeminiLiveCall();
+  grantMic({getTracks:()=>[{stop(){stopped=true}}]});
+  await pending;
+  assert.equal(stopped,true);
+  assert.equal(liveMicStream,null);
+  assert.equal(geminiLiveActive,false);
   const decoded=[], started=[];
   let release;
   audioCtx.decodeAudioData=async bytes=>{
@@ -96,6 +139,6 @@ const run = vm.runInNewContext(js+'\n(async()=>{'+`
 run.then(()=>{
   assert.equal(sends,0);
   assert.equal(played,0);
-  assert.equal(recordingCount,3);
+  assert.equal(recordingCount,4);
   console.log("Wake, disconnect, resume, interrupt, stop, ordered predecode and no replay passed.");
 }).catch(err=>{console.error(err);process.exitCode=1});

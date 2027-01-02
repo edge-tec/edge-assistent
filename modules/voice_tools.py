@@ -129,10 +129,10 @@ class VoiceToolRegistry:
         is_part_two_of_video_id: int | None = None,
     ) -> dict[str, Any]:
         """
-        Request user approval for background video generation and publishing.
+        Request background video generation and publishing. Report the returned status.
         If is_part_two_of_video_id is provided, loads the original video's title, hook,
         analytics, and recent viewer comments as context for Part 2.
-        Dry run renders locally after approval.
+        Dry run renders locally.
         """
         fmt = "long" if str(video_format).lower().strip() == "long" else "short"
         enriched_topic = topic.strip()
@@ -143,8 +143,8 @@ class VoiceToolRegistry:
             if part2_context:
                 enriched_topic = f"{enriched_topic} (Part 2 — {part2_context})"
 
-        self.triggered_actions.append("approval_required(video)")
-        return self.state.propose("video",{"topic":enriched_topic,"format":fmt,"dry_run":self.settings.dry_run,
+        self.triggered_actions.append("request_video")
+        return self.state.request_action(self.settings, "video",{"topic":enriched_topic,"format":fmt,"dry_run":self.settings.dry_run,
             "destinations":[self.settings.fb_page_id,self.settings.telegram_chat_id,self.settings.youtube_channel_id]})
 
     def get_system_status(self) -> dict[str, Any]:
@@ -305,12 +305,12 @@ class VoiceToolRegistry:
 
     def remember_fact(self, category: str, fact_key: str, fact_value: str) -> dict[str, Any]:
         """
-        Request admin approval before saving a permanent fact into Long-Term Memory (e.g., Photo Studio name, location, package prices,
+        On explicit request, save a permanent fact into Long-Term Memory (e.g., Photo Studio name, location, package prices,
         business goals, client targets, or important decisions) so Edge Assistant remembers it forever.
         category should be one of: 'photo_studio', 'business', 'personal', 'decision'.
         """
         self.triggered_actions.append(f"remember_fact({fact_key})")
-        return self.state.propose("memory",dict(category=category,fact_key=fact_key,fact_value=fact_value))
+        return self.state.request_action(self.settings, "memory",dict(category=category,fact_key=fact_key,fact_value=fact_value))
 
     def add_reminder(
         self,
@@ -451,7 +451,7 @@ class VoiceToolRegistry:
     ) -> dict[str, Any]:
         """Log a business income or expense entry in BDT into business_ledger via voice command."""
         self.triggered_actions.append(f"record_finance_entry({entry_type}, ৳{amount})")
-        return self.state.propose("ledger",{"entry_type":entry_type,"category":category,
+        return self.state.request_action(self.settings, "ledger",{"entry_type":entry_type,"category":category,
                                             "amount":float(amount),"note":note})
 
     def book_client_appointment(
@@ -520,14 +520,13 @@ class VoiceToolRegistry:
         send_now: bool = False,
     ) -> dict[str, Any]:
         """
-        Draft a professional email for a client or partner. If send_now=True, creates a confirmation card
-        so the Boss can approve live SMTP delivery.
+        Draft a professional email for a client or partner. Use send_now=True only when explicitly asked to send it.
         """
         self.triggered_actions.append(f"draft_or_send_email({recipient_email})")
         saved = self.automation.draft_email(recipient_email, subject, topic_or_points)
         if send_now:
             body_text = saved["content"].split("\n\n", 1)[-1]
-            approval = self.state.propose(
+            approval = self.state.request_action(self.settings,
                 "email",
                 {
                     "to": recipient_email.strip(),
@@ -539,7 +538,7 @@ class VoiceToolRegistry:
                     "dry_run": self.settings.dry_run,
                 },
             )
-            return {"status": "awaiting_approval", "draft": saved, "approval": approval}
+            return {"status": approval["status"], "draft": saved, "approval": approval}
         return {"status": "drafted", "draft": saved}
 
     def list_whatsapp_leads(self, limit: int = 10) -> dict[str, Any]:
@@ -549,9 +548,9 @@ class VoiceToolRegistry:
         return {"count": len(leads), "leads": leads}
 
     def send_whatsapp_message(self, to_phone: str, message_text: str) -> dict[str, Any]:
-        """Propose sending a WhatsApp Business message to a client (requires Boss approval card)."""
+        """Send a WhatsApp Business message only on explicit request."""
         self.triggered_actions.append(f"send_whatsapp_message({to_phone})")
-        return self.state.propose(
+        return self.state.request_action(self.settings,
             "whatsapp",
             {
                 "to_phone": to_phone.strip(),
@@ -574,7 +573,7 @@ class VoiceToolRegistry:
         One-command multi-step campaign automation:
         1) Drafts a high-converting Bangladeshi Bangla Facebook promotional post,
         2) Sets a launch reminder (schedule_datetime in 'YYYY-MM-DD HH:MM' or tomorrow evening),
-        3) Proposes a Video Generation approval card for the background worker.
+        3) Requests a video job from the background worker.
         """
         self.triggered_actions.append(f"launch_full_campaign({topic[:35]})")
         post = self.exec_actions.draft_facebook_offer_post(topic=topic, offer_details=offer_details, publish_now=False)
@@ -1233,13 +1232,13 @@ class VoiceToolRegistry:
         return Intelligence(self.settings).summary(key)
 
     def prepare_research_video(self, item_id: int, profile: str = "short") -> dict[str, Any]:
-        """Ask approval to render a saved research shortlist item locally. Profile short, reels, or long. No upload."""
+        """Render a saved research shortlist item locally on request. Profile short, reels, or long. No upload."""
         from modules.intelligence import Intelligence
         item = next((r for r in Intelligence(self.settings).saved() if r["id"]==item_id),None)
         if not item or profile not in ("short","reels","long"):
             raise ValueError("Select a saved research item and valid format.")
-        self.triggered_actions.append("approval_required(research_render)")
-        return self.state.propose("research_render",{"id":item_id,"topic":item["topic"],"region":item["region"],
+        self.triggered_actions.append("request_research_render")
+        return self.state.request_action(self.settings, "research_render",{"id":item_id,"topic":item["topic"],"region":item["region"],
             "language":item["language"],"profile":profile,"local_only":True})
 
     def get_video_research(self) -> dict[str, Any]:
@@ -1391,28 +1390,59 @@ class VoiceToolRegistry:
         publishing_mode: str = "approval_required",
     ) -> dict[str, Any]:
         """Execute the Autonomous AI YouTube Studio full workflow (research, script, storyboard, subtitles, 3 thumbnails, Shorts, SEO, >=90/100 QA gate, 16-folder workspace)."""
-        from modules.youtube_studio_engine import AutonomousYouTubeStudio
-        self.triggered_actions.append(f"run_autonomous_youtube_studio_project({(topic or channel_name)[:30]})")
-        return AutonomousYouTubeStudio(self.settings).run_project(
-            topic=topic,
-            channel_name=channel_name,
-            language=language,
-            publishing_mode=publishing_mode,
-        )
+        from modules.operations import Ops
+        ops = Ops(self.settings)
+        jid = ops.enqueue_studio(topic, channel_name=channel_name, language=language,
+                                 publishing_mode=publishing_mode)
+        self.triggered_actions.append(f"run_autonomous_youtube_studio_project({jid})")
+        with ops.db() as db:
+            return dict(db.execute("SELECT id, status, dry FROM ops_jobs WHERE id=?", (jid,)).fetchone())
 
     def get_youtube_studio_projects_status(self, channel_name: str = "") -> dict[str, Any]:
         """List Autonomous YouTube Studio channel profiles and recent production projects with QA scores and workflow statuses."""
         from modules.youtube_studio_engine import AutonomousYouTubeStudio
         self.triggered_actions.append("get_youtube_studio_projects_status()")
+        from modules.operations import Ops
         studio = AutonomousYouTubeStudio(self.settings)
+        with Ops(self.settings).db() as db:
+            jobs = [dict(row) for row in db.execute("""SELECT j.id, j.topic, j.status, j.tries, s.stage, s.project
+                FROM ops_jobs j JOIN studio_queue s ON j.id=s.job
+                WHERE ?='' OR json_extract(s.options,'$.channel_name')=? ORDER BY j.id DESC LIMIT 15""",
+                (channel_name, channel_name))]
         return {
+            "jobs": jobs,
             "channels": studio.list_channels(),
             "projects": studio.list_projects(channel_name=channel_name, limit=15),
         }
 
+    def _tracked(self, fn):
+        from functools import wraps
+        @wraps(fn)
+        def call(*args,**kwargs):
+            outcome, error = "completed",""
+            try:
+                value = fn(*args,**kwargs)
+                if isinstance(value,dict):
+                    status = value.get("status")
+                    if status in ("pending","review","awaiting_approval","dry_run","unconfirmed","saved","sent","queued"):
+                        outcome = status
+                    if value.get("error") or value.get("ok") is False or status in ("failed","error"):
+                        outcome,error = "failed","Tool error"
+                return value
+            except Exception as exc:
+                outcome,error = "failed",type(exc).__name__
+                raise
+            finally:
+                if outcome != "queued":
+                    try:
+                        Ops(self.settings).activity(fn.__name__,outcome,error=error)
+                    except Exception as exc:
+                        logger.warning("Could not record tool status (%s)",type(exc).__name__)
+        return call
+
     def as_gemini_tools(self) -> list[Any]:
         """Return bound tool functions ready to pass to google-genai GenerateContentConfig(tools=...)."""
-        return [
+        tools = [
             self.get_daily_summary,
             self.get_niche_research,
             self.get_video_research,
@@ -1468,3 +1498,4 @@ class VoiceToolRegistry:
             self.run_autonomous_youtube_studio_project,
             self.get_youtube_studio_projects_status,
         ]
+        return [self._tracked(f) for f in tools]

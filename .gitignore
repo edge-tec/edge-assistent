@@ -29,3 +29,6 @@ youtube_client_secrets.json
 *.backups/
 
 /releases/*.tar.gz
+
+# Local channel production workspaces
+/videos/

@@ -105,6 +105,18 @@ def render_youtube_connect_hub(
                         st.session_state["yt_hub_live_status"] = _verify(settings)
                     st.rerun()
                 if settings.youtube_token_file.is_file():
+                    st.caption("এই পরীক্ষায় Dry Run চালু থাকলেও একটি ৬ সেকেন্ডের প্রাইভেট ভিডিও আপলোড হবে। পরের ক্লিকে একই ভিডিও যাচাই হবে।")
+                    if st.button("Private upload test",key="yt_private_probe",width="stretch"):
+                        from modules.youtube_probe import private_upload_check
+                        try:
+                            probe = private_upload_check(settings)
+                            if probe["verified"]:
+                                st.success("YouTube ভিডিও প্রসেস করেছে। সঠিক চ্যানেল ও Private অবস্থা যাচাই হয়েছে।")
+                                st.link_button("YouTube-এ দেখুন","https://youtu.be/"+probe["id"])
+                            else:
+                                st.info("আপলোড আইডি পাওয়া গেছে। প্রসেসিং শেষে আবার যাচাই করুন।")
+                        except Exception as exc:
+                            st.error(f"আপলোড যাচাই অসম্পূর্ণ ({type(exc).__name__})। চ্যানেল, OAuth ও YouTube Studio দেখুন।")
                     if st.button("Disconnect OAuth", icon=":material/link_off:", width="stretch", key="yt_hub_disconnect_btn"):
                         disconnect_default_youtube(settings)
                         st.session_state.pop("yt_hub_live_status", None)
@@ -216,15 +228,19 @@ def render_youtube_connect_hub(
                             try:
                                 tok = authenticate_youtube(
                                     client_secrets_file=sec_file,
-                                    token_output_file=DEFAULT_TOKEN_PATH,
+                                    token_output_file=settings.youtube_token_file,
+                                    expected_channel=settings.youtube_channel_id,
                                     open_browser=True,
                                 )
                                 save_env_fn({"YOUTUBE_TOKEN_FILE": str(tok)})
                                 st.session_state["yt_hub_live_status"] = _verify(settings)
+                                if not st.session_state["yt_hub_live_status"]["oauth_connected"]:
+                                    st.error("YouTube যাচাই হয়নি।")
+                                    return
                                 st.success("YouTube কানেক্ট সম্পন্ন হয়েছে!")
                                 st.rerun()
                             except Exception as exc:
-                                st.error(f"YouTube OAuth ব্যর্থ: {exc}")
+                                st.error(f"YouTube OAuth ব্যর্থ ({type(exc).__name__})। Desktop client ও চ্যানেল নির্বাচন পরীক্ষা করুন।")
 
         # ------------------------------------------------------------------
         # SUB-TAB 3: Multi-Channel Manager (Synced with Video Calendar)

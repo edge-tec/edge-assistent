@@ -89,7 +89,8 @@ def install(app: FastAPI):
         client_host = request.client.host if request.client else ""
         if access.local_request(client_host, request.headers):
             request.state.token = "local-dev"
-            result = await call_next(request)
+            with access.admin_tasks(access.desktop()):
+                result = await call_next(request)
             result.headers["Cache-Control"] = "private, no-store"
             result.headers["X-Content-Type-Options"] = "nosniff"
             return result
@@ -98,7 +99,9 @@ def install(app: FastAPI):
         token = header[7:] if bearer else request.cookies.get("edge_session","")
         if not bearer and request.method not in ("GET","HEAD") and request.headers.get("x-edge-ui") != "1":
             return JSONResponse({"detail":"Bearer token required"},401)
-        valid = await run_in_threadpool(access.allowed, token)
+        scope = await run_in_threadpool(access.session_scope, token)
+        valid = scope in ("admin","password_session")
+        admin = valid
         if not valid and path.startswith("/media/output/"):
             valid = await run_in_threadpool(access.allowed, request.query_params.get("grant",""),
                                              "media:"+path[len("/media/output/"):])
@@ -107,7 +110,11 @@ def install(app: FastAPI):
                 return HTMLResponse(_render_login_html(), headers={"Cache-Control":"no-store","X-Frame-Options":"DENY"})
             return JSONResponse({"detail":"Sign in required"},401,headers={"WWW-Authenticate":"Bearer"})
         request.state.token = token
-        result = await call_next(request)
+        if admin:
+            with access.admin_tasks(scope == "password_session"):
+                result = await call_next(request)
+        else:
+            result = await call_next(request)
         result.headers["Cache-Control"] = "private, no-store"
         result.headers["X-Content-Type-Options"] = "nosniff"
         return result

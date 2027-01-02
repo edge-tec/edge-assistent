@@ -20,7 +20,7 @@ NonEmpty = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)
 from config.settings import Settings, setup_logging, live_settings as _live_settings
 from database.db import VideoBrainDB
 from modules.assistant_state import AssistantState
-from modules import owner_voice
+from modules import owner_voice, access
 from modules.bangla_dialogue import history_item
 from modules.voice_agent import VOICE_CACHE_DIR, BanglaVoiceAgent, cleanup_old_audio
 
@@ -195,6 +195,8 @@ async def _check_speaker(audio, pin, proof=None):
     data = await audio.read(MAX_BYTES+1)
     if not data or len(data)>MAX_BYTES:
         raise HTTPException(400,"খালি বা অতিরিক্ত বড় রেকর্ডিং।")
+    if access.task_session():
+        return data
     try:
         sample = await proof.read(MAX_BYTES+1) if proof else None
         await run_in_threadpool(owner_voice.verify_turn, _live_settings(), data, pin, sample)
@@ -322,7 +324,7 @@ def add_memory_fact(req: MemoryItemRequest, x_owner_pin: str = Header("")) -> di
     from modules.memory_store import AssistantMemoryStore
 
     cfg=_live_settings()
-    if owner_voice.enabled(cfg):
+    if not access.task_session() and owner_voice.enabled(cfg):
         if not x_owner_pin:
             raise HTTPException(428,"তথ্য সেভ করতে মালিকের PIN দিন।")
         confirm_sensitive(x_owner_pin)
@@ -335,6 +337,8 @@ def add_memory_fact(req: MemoryItemRequest, x_owner_pin: str = Header("")) -> di
 
 
 def confirm_sensitive(x_owner_pin: str = Header("")):
+    if access.task_session():
+        return
     try:
         owner_voice.require_action(_live_settings(),x_owner_pin)
     except owner_voice.OwnerRequired as exc:

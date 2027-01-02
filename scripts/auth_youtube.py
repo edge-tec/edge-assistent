@@ -1,8 +1,9 @@
-"""1-Click YouTube OAuth2 Login Helper — generates yt_token.json with Upload, Analytics & Comment scopes."""
+"""1-Click YouTube OAuth2 Login Helper — generates credentials/youtube_token.json with Upload, Analytics & Comment scopes."""
 
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import sys
 from pathlib import Path
@@ -21,11 +22,12 @@ YOUTUBE_ALL_SCOPES: list[str] = [
 
 def authenticate_youtube(
     client_secrets_file: Path | str = "credentials/youtube_client_secrets.json",
-    token_output_file: Path | str = "yt_token.json",
+    token_output_file: Path | str = "credentials/youtube_token.json",
     open_browser: bool = True,
+    expected_channel: str = "",
 ) -> Path:
     """
-    Launch Google OAuth2 local-server consent flow and save a refreshable yt_token.json
+    Launch Google OAuth2 local-server consent flow and save a refreshable credentials/youtube_token.json
     covering YouTube Upload, YouTube Analytics API v2, and YouTube Comment Replies.
     """
     secrets_path = Path(client_secrets_file)
@@ -37,17 +39,20 @@ def authenticate_youtube(
             "Upload it in ⚙️ Settings & Keys or download it from Google Cloud Console."
         )
 
+    if "installed" not in json.loads(secrets_path.read_text(encoding="utf8")):
+        raise ValueError("Desktop sign-in requires a Google Desktop app client")
     logger.info("Starting Google OAuth2 flow for YouTube (Upload + Analytics + Comments)...")
     flow = InstalledAppFlow.from_client_secrets_file(str(secrets_path), scopes=YOUTUBE_ALL_SCOPES)
     creds = flow.run_local_server(
-        port=0,
+        host="127.0.0.1",port=0,timeout_seconds=300,
         access_type="offline",
         prompt="consent",
         open_browser=open_browser,
     )
 
-    token_path.parent.mkdir(parents=True, exist_ok=True)
-    token_path.write_text(creds.to_json(), encoding="utf-8")
+    from modules.youtube_probe import checked_token, save_secret
+    checked_token(creds,expected_channel)
+    save_secret(token_path,creds.to_json())
     logger.info("Saved YouTube OAuth2 token successfully -> %s", token_path.resolve())
     return token_path
 
@@ -63,8 +68,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--out",
         type=Path,
-        default=Path("yt_token.json"),
-        help="Destination path for saved yt_token.json.",
+        default=Path("credentials/youtube_token.json"),
+        help="Destination path for saved credentials/youtube_token.json.",
     )
     parser.add_argument(
         "--no-browser",
@@ -82,9 +87,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"SUCCESS: YouTube OAuth token saved to {out}")
         return 0
     except Exception as exc:
-        logger.error("YouTube OAuth failed: %s", exc)
+        logger.error("YouTube OAuth failed (%s)", type(exc).__name__)
         return 1
 
 
 if __name__ == "__main__":
+    sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
     sys.exit(main())

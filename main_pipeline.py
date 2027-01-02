@@ -15,7 +15,7 @@ from database.db import VideoBrainDB
 from modules.analytics_fetcher import AnalyticsFetcher
 from modules.community_bot import CommunityBot
 from modules.feedback_loop import FeedbackLoop
-from modules.gemini_client import GeminiBrain
+from modules.video_providers import VideoBrain
 from modules.media_engine import MediaEngine, MissingVisuals
 from modules.publisher import PlatformPublisher
 from modules.script_generator import GeneratedScript, ScriptGenerator
@@ -96,7 +96,7 @@ def run_daily_pipeline(
     cfg = settings or Settings()
     setup_logging(cfg)
     db = VideoBrainDB(cfg.db_path)
-    brain = GeminiBrain(api_key=cfg.gemini_api_key, model=cfg.gemini_model, db_path=cfg.db_path)
+    brain = VideoBrain(cfg)
 
     analytics = AnalyticsFetcher(cfg, db)
     snapshots_added = analytics.fetch_due_snapshots()
@@ -140,6 +140,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="daily",
         help="'daily': full end-to-end cycle; 'analytics': fetch metrics + feedback loop; 'community': poll YT comments.",
     )
+    parser.add_argument("--queue",action="store_true",help="Queue a production job for worker.py")
     parser.add_argument("--format", choices=["short", "long"], default="short")
     parser.add_argument("--topic", type=str, default=None, help="Optional manual topic override.")
     return parser.parse_args(argv)
@@ -150,23 +151,34 @@ def main(argv: list[str] | None = None) -> int:
     cfg = Settings()
     setup_logging(cfg)
 
+    from modules.operations import Ops
+    ops = Ops(cfg)
     try:
+        if args.mode == "daily" and args.queue:
+            from dataclasses import replace
+            job = Ops(replace(cfg,video_profile=args.format)).enqueue_video(args.topic or "",args.format)
+            logger.info("Queued video job %s",job)
+            return 0
         if args.mode == "analytics":
             db = VideoBrainDB(cfg.db_path)
-            brain = GeminiBrain(api_key=cfg.gemini_api_key, model=cfg.gemini_model, db_path=cfg.db_path)
+            brain = VideoBrain(cfg)
             AnalyticsFetcher(cfg, db).fetch_due_snapshots()
             FeedbackLoop(cfg, db, brain).run()
+            ops.activity("analytics","completed")
             return 0
 
         if args.mode == "community":
             db = VideoBrainDB(cfg.db_path)
-            brain = GeminiBrain(api_key=cfg.gemini_api_key, model=cfg.gemini_model, db_path=cfg.db_path)
+            brain = VideoBrain(cfg)
             CommunityBot(cfg, db, brain).poll_youtube_comments()
+            ops.activity("community","completed")
             return 0
 
-        run_daily_pipeline(video_format=args.format, manual_topic=args.topic, settings=cfg)
+        summary = run_daily_pipeline(video_format=args.format, manual_topic=args.topic, settings=cfg)
+        ops.activity("daily","review" if summary.get("review") else "completed",file=summary.get("video_path",""))
         return 0
     except Exception as exc:
+        ops.activity(args.mode,"failed",error=type(exc).__name__)
         logger.exception("Pipeline execution failed: %s", exc)
         return 1
 

@@ -41,8 +41,17 @@ class DeliveryTests(unittest.TestCase):
         self.item = {"id":"42","area":"Mirpur","rent":12000,"phone":"01712345678"}
         self.get.return_value.json.return_value = {"listings":[self.item]}
 
+    def test_invalid_signed_payloads(self):
+        for rental in (False, True):
+            for payload in (b"{", [], None):
+                self.assertEqual(self.signed(payload, rental).status_code, 400)
+        for entry in (None, {"messaging": [1]}, {"changes": [{"field":"feed", "value":"bad"}]}):
+            self.assertEqual(self.signed({"entry":[entry]}).status_code, 400)
+        self.post.assert_not_called()
+        self.assertFalse(self.cfg.db_path.exists())
+
     def signed(self, payload, rental=False):
-        body = json.dumps(payload).encode()
+        body = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
         secret = self.cfg.tolet24_webhook_secret if rental else self.cfg.meta_app_secret
         signature = "sha256="+hmac.new(secret.encode(),body,hashlib.sha256).hexdigest()
         header = "X-Tolet24-Signature" if rental else "X-Hub-Signature-256"

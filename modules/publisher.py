@@ -197,7 +197,7 @@ class PlatformPublisher:
             logger.warning("Telegram auto-delivery failed: %s", exc)
             return False, str(exc)
 
-    def upload_youtube(self, script: GeneratedScript, video_path: Path, expected_channel: str = "") -> str | None:
+    def upload_youtube(self, script: GeneratedScript, video_path: Path, expected_channel: str = "", *, publish_at: str = "") -> str | None:
         """Upload video to YouTube using OAuth2 credentials saved in YOUTUBE_TOKEN_FILE."""
         token_path = self._settings.youtube_token_file
         if not token_path.exists():
@@ -236,6 +236,12 @@ class PlatformPublisher:
                     "selfDeclaredMadeForKids": False,
                 },
             }
+            if publish_at:
+                from datetime import datetime, timezone
+                when = datetime.fromisoformat(publish_at.replace("Z", "+00:00"))
+                if when.tzinfo is None or when <= datetime.now(timezone.utc):
+                    raise ValueError("Expected a future publish time with timezone")
+                body["status"].update(privacyStatus="private", publishAt=publish_at)
             media = MediaFileUpload(str(video_path), mimetype="video/mp4", resumable=True)
             request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
             response = request.execute()

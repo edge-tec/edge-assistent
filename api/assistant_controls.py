@@ -1,5 +1,5 @@
 from fastapi import APIRouter, HTTPException, Header, UploadFile
-from modules import owner_voice
+from modules import owner_voice, access
 from pydantic import BaseModel, StrictBool
 from config.settings import live_settings
 from modules.assistant_state import AssistantState
@@ -23,7 +23,7 @@ def context():
 
 @router.post("/context")
 def change_context(data: Preference, x_owner_pin: str = Header("")):
-    if data.clear:
+    if data.clear and not access.task_session():
         try:
             owner_voice.require_action(live_settings(),x_owner_pin)
         except owner_voice.OwnerRequired as exc:

@@ -314,10 +314,15 @@ class MediaEngine:
                 reserved.discard(old_source.get("id"))
                 if old_source.get("frames") in stock.frames:
                     stock.frames.remove(old_source["frames"])
-            audio_path, duration = self._tts.synthesize(
-                scene.narration,
-                temp_dir / f"scene_{idx:02d}_voice",
-            )
+            stem = temp_dir / f"scene_{idx:02d}_voice"
+            try:
+                audio_path, duration = self._tts.synthesize(scene.narration, stem)
+            except Exception:
+                if not isinstance(self._tts,(ClonedOrEdgeTTSProvider,EdgeTTSProvider)):
+                    raise
+                from modules.video_providers import local_voice
+                audio_path = local_voice(scene.narration,stem.with_suffix(".wav"))
+                duration = _probe_audio_duration(audio_path)
             clip_path: Path | None = None
             img_path: Path | None = None
 

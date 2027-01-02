@@ -8,6 +8,7 @@ import secrets
 import sqlite3
 import time
 from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -15,6 +16,27 @@ from cryptography.hazmat.primitives.hashes import SHA1
 from cryptography.hazmat.primitives.twofactor.totp import TOTP
 
 AUTH_PATH = Path(__file__).resolve().parents[1] / "credentials" / "admin.db"
+
+
+_task_session = ContextVar("verified_admin_task", default=False)
+
+
+@contextmanager
+def admin_tasks(verified):
+    """Only enter after verifying the admin request or local desktop connection."""
+    marker = _task_session.set(verified)
+    try:
+        yield
+    finally:
+        _task_session.reset(marker)
+
+
+def task_session():
+    return _task_session.get()
+
+
+def desktop():
+    return os.getenv("EDGE_DESKTOP_PROCESS") == "1" and os.getenv("APP_HOST") == "127.0.0.1"
 
 
 def local_skip_auth() -> bool:
@@ -26,7 +48,7 @@ def local_skip_auth() -> bool:
 def local_request(client_host, headers) -> bool:
     """Limit development access to direct loopback traffic."""
     local = {"localhost", "127.0.0.1", "::1"}
-    if not local_skip_auth() or client_host not in local:
+    if not (desktop() or local_skip_auth()) or client_host not in local:
         return False
     fields = {k.lower(): v for k, v in headers.items()}
     if any(k.startswith("x-forwarded-") or k in ("forwarded", "x-real-ip") for k in fields):
@@ -34,6 +56,13 @@ def local_request(client_host, headers) -> bool:
     try:
         host = urlsplit("//" + fields.get("host", ""))
         origin = urlsplit(fields["origin"]) if "origin" in fields else host
+        if desktop():
+            if host.port not in (8008,8501) or origin.port not in (8008,8501):
+                return False
+            if "origin" in fields and origin.scheme != "http":
+                return False
+            if fields.get("sec-fetch-site") == "cross-site" and "origin" not in fields:
+                return False
         return host.hostname in local and origin.hostname in local and not host.username
     except ValueError:
         return False
@@ -137,7 +166,7 @@ def login(password, code=""):
             # Password-only mode (2-step disabled)
             if pw_ok:
                 db.execute("UPDATE admin SET failures=0,blocked=0")
-                return issue(db, "admin", 8*3600)
+                return issue(db, "password_session", 8*3600)
         else:
             code = "".join(str(code or "").split())
             if len(code) == 6 and code.isascii() and code.isdigit():
@@ -145,18 +174,24 @@ def login(password, code=""):
                 valid = next((i for i in (step, step-1, step+1) if i > last and hmac.compare_digest(otp(seed, i), code)), None)
                 if pw_ok and valid is not None:
                     db.execute("UPDATE admin SET failures=0,blocked=0,last_step=?", (valid,))
-                    return issue(db, "admin", 8*3600)
+                    return issue(db, "password_session", 8*3600)
         failures += 1
         db.execute("UPDATE admin SET failures=?,blocked=?", (failures % 5, now+300 if failures >= 5 else 0))
         return None
 
 
-def allowed(token, scope="admin"):
+def session_scope(token):
     if not token or len(token) > 128:
-        return False
+        return None
     with store() as db:
-        return bool(db.execute("SELECT 1 FROM tokens WHERE digest=? AND scope=? AND expires>?",
-                               (fingerprint(token),scope,time.time())).fetchone())
+        row = db.execute("SELECT scope FROM tokens WHERE digest=? AND expires>?",
+                         (fingerprint(token),time.time())).fetchone()
+        return row[0] if row else None
+
+
+def allowed(token, scope="admin"):
+    actual = session_scope(token)
+    return actual == scope or (scope == "admin" and actual == "password_session")
 
 
 def revoke(token):

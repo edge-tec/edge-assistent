@@ -1,4 +1,5 @@
 """No real microphone, remote model or live API is used."""
+import sqlite3
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -30,6 +31,23 @@ class OwnerTests(TestCase):
     def setup_guard(self,strict=False):
         with patch.object(owner,"embeddings",return_value=self.me):
             owner.enroll(self.cfg,[b"private voice one",b"private voice two"],self.pin,strict)
+
+    def test_profile_drift_guard(self):
+        self.setup_guard()
+        with patch.object(owner, "embeddings", return_value=self.me):
+            owner.learn(self.cfg, b"new", self.pin)
+            self.assertTrue(owner.match_report(self.cfg, b"owner")["matched"])
+            with sqlite3.connect(owner._path(self.cfg)) as db:
+                db.execute("UPDATE baseline SET center=?", (self.guest.tobytes(),))
+            self.assertFalse(owner.matches(self.cfg, b"other"))
+
+    def test_recall_older_bangla_facts(self):
+        from modules.memory_store import AssistantMemoryStore
+        store = AssistantMemoryStore(self.cfg.db_path)
+        store.remember("personal", "ঠিকানা", "মিরপুর")
+        store.remember("personal", "রং", "নীল")
+        self.assertIn("মিরপুর", store.render_for_prompt(limit=1, query="আমার ঠিকানা কী?"))
+        self.assertEqual(store.search("unrelated"), [])
 
     def test_one_time_spoken_challenge(self):
         from modules.local_voice import digits

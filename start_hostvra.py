@@ -30,8 +30,30 @@ def ensure_meta_verify_token(env_path: Path) -> None:
     os.environ["META_WEBHOOK_VERIFY_TOKEN"] = token
 
 
+def existing_worker():
+    """An independently launched Mac worker may already own this project's lock."""
+    if os.name != "posix":
+        return False
+    import fcntl
+    from config.settings import Settings
+    path = Path(str(Settings().db_path)+".worker.lock")
+    if not path.exists():
+        return False
+    with path.open("a+b") as lock:
+        try:
+            fcntl.flock(lock,fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+    return False
+
+
 def main() -> int:
     load_dotenv(ROOT / ".env")
+    desktop = sys.argv[1:] == ["--local-desktop"]
+    os.environ.pop("EDGE_DESKTOP_PROCESS",None)
+    if desktop:
+        os.environ.update(EDGE_DESKTOP_PROCESS="1", APP_HOST="127.0.0.1",
+                          API_PORT="8008", DASHBOARD_PORT="8501", APP_MODE="all")
     if os.getenv("LOCAL_SKIP_AUTH","").strip().lower() in ("1","true","yes"):
         print("Hostvra requires LOCAL_SKIP_AUTH=false")
         return 1
@@ -67,6 +89,8 @@ def main() -> int:
             "--port",
             str(api_port),
         ]
+        if desktop:
+            api_cmd.append("--no-proxy-headers")
         procs.append(subprocess.Popen(api_cmd, cwd=str(ROOT)))
 
     if mode in ("dashboard", "all"):
@@ -89,11 +113,16 @@ def main() -> int:
         print(f"Invalid APP_MODE='{mode}'. Use 'all', 'dashboard', or 'api'.")
         return 1
 
-    procs.append(subprocess.Popen([py, "worker.py"], cwd=str(ROOT)))
+    independent = desktop and existing_worker()
+    if not independent:
+        procs.append(subprocess.Popen([py, "worker.py"], cwd=str(ROOT)))
 
     # Let the process manager restart the pair if either service stops.
     try:
         while True:
+            if independent and not existing_worker():
+                procs.append(subprocess.Popen([py, "worker.py"], cwd=str(ROOT)))
+                independent = False
             for child in procs:
                 code = child.poll()
                 if code is not None:

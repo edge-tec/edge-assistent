@@ -18,6 +18,15 @@ def monitor(ops):
         time.sleep(5)
 
 
+def health_watch(ops):
+    while True:
+        time.sleep(60)
+        try:
+            ops.monitor_services()
+        except Exception:
+            logging.exception("Health monitor failed")
+
+
 def deliveries(ops):
     while True:
         try:
@@ -83,6 +92,22 @@ def watch_competitor_trends(ops):
         time.sleep(6 * 3600)
 
 
+def watch_studio(ops):
+    from modules.studio_plans import Plans
+    while True:
+        try:
+            cfg = live_settings()
+            if cfg.db_path.resolve() == ops.path.resolve():
+                plans = Plans(cfg)
+                plans.tick()
+                plans.dispatch()
+                ops.state("studio_heartbeat",time.time())
+                ops.state("channel_worker",time.time())
+        except Exception as exc:
+            logging.warning("Studio schedule cycle failed (%s)",type(exc).__name__)
+        time.sleep(15)
+
+
 def main():
     cfg = Settings()
     setup_logging(cfg)
@@ -95,7 +120,9 @@ def main():
             import fcntl
             fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         ops.recover()
+        threading.Thread(target=watch_studio,args=(ops,),daemon=True).start()
         threading.Thread(target=monitor,args=(ops,),daemon=True).start()
+        threading.Thread(target=health_watch,args=(ops,),daemon=True).start()
         threading.Thread(target=deliveries,args=(ops,),daemon=True).start()
         threading.Thread(target=watch_videos,args=(ops,),daemon=True).start()
         threading.Thread(target=watch_facebook_community,args=(ops,),daemon=True).start()

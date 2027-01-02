@@ -254,8 +254,10 @@ async def receive_tolet24_webhook(
         raise HTTPException(status_code=403, detail="Invalid X-Tolet24-Signature.")
     try:
         payload = await request.json()
-    except Exception:
-        payload = {}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid webhook JSON.") from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Expected a webhook object.")
     event_name = str(payload.get("event") or payload.get("type") or "unknown")
     event_id = record_tolet24_webhook_event(cfg.db_path, event_name, raw_body.decode("utf-8", errors="replace"))
     invalidate_tolet24_catalog_cache()
@@ -272,6 +274,41 @@ def register_tolet24_webhook(callback_url: str = "") -> dict[str, Any]:
     )
     client = ToLet24Client(base_url=cfg.tolet24_api_base, api_key=cfg.tolet24_api_key, env=cfg.tolet24_env)
     return client.register_webhook(target_url)
+
+
+@app.on_event("startup")
+async def start_worker_monitor():
+    import asyncio
+    from config.settings import live_settings
+    from modules.operations import Ops
+
+    def check():
+        import time
+        ops = Ops(live_settings())
+        with ops.db() as db:
+            row = db.execute("SELECT value FROM ops_state WHERE key='heartbeat'").fetchone()
+        offline = not row or time.time() - float(row[0]) > 60
+        ops.check_incidents({"Worker": "Worker heartbeat missing" if offline else None})
+
+    async def watch():
+        while True:
+            await asyncio.sleep(60)
+            try:
+                await asyncio.to_thread(check)
+            except Exception:
+                import logging
+                logging.exception("Worker monitor failed")
+
+    app.state.worker_monitor = asyncio.create_task(watch())
+
+
+@app.on_event("shutdown")
+async def stop_worker_monitor():
+    import asyncio
+    task = getattr(app.state, "worker_monitor", None)
+    if task:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 @app.on_event("startup")

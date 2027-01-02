@@ -125,6 +125,7 @@ def verify_ws_auth(websocket: WebSocket) -> bool:
     """Authenticate WebSocket using the same policy as api/security.py (loopback skip or valid admin token)."""
     client_host = websocket.client.host if websocket.client else ""
     if access.local_request(client_host, websocket.headers):
+        websocket.state.auto_tasks = access.desktop()
         return True
     auth_header = websocket.headers.get("authorization", "")
     token = auth_header[7:] if auth_header.startswith("Bearer ") else ""
@@ -133,7 +134,11 @@ def verify_ws_auth(websocket: WebSocket) -> bool:
     if not token:
         protocols = websocket.scope.get("subprotocols", [])
         token = next((v.removeprefix("edge-auth.") for v in protocols if v.startswith("edge-auth.")), "")
-    return access.allowed(token)
+    scope = access.session_scope(token)
+    websocket.state.auto_tasks = scope == "password_session"
+    if websocket.state.auto_tasks:
+        websocket.state.login_token = token
+    return scope in ("admin","password_session")
 
 
 def _ev_get(ev: Any, key: str, default: Any = None) -> Any:
@@ -152,9 +157,14 @@ async def run_live_websocket(
         await websocket.close(code=4401, reason="Sign in required")
         return
 
+    with access.admin_tasks(getattr(websocket.state, "auto_tasks", False)):
+        await _run_authenticated_live(websocket, settings, voice)
+
+
+async def _run_authenticated_live(websocket, settings, voice):
     await websocket.accept(subprotocol="edge-live" if "edge-live" in websocket.scope.get("subprotocols", []) else None)
 
-    if owner_voice.enabled(settings):
+    if not access.task_session() and owner_voice.enabled(settings):
         await websocket.send_json({"type":"speaker_guard"})
         await websocket.close(code=1000)
         return
@@ -267,7 +277,7 @@ async def run_live_websocket(
                         msg_type = message.get("type")
                         if msg_type == "websocket.disconnect":
                             return
-                        if owner_voice.enabled(settings):
+                        if not access.task_session() and owner_voice.enabled(settings):
                             await _safe_send_json({"type":"speaker_guard"})
                             await websocket.close(code=1000)
                             return
@@ -398,6 +408,10 @@ async def run_live_websocket(
                                         )
 
                         elif et == "function_call":
+                            token = getattr(websocket.state, "login_token", None)
+                            if token and not await asyncio.to_thread(access.allowed, token, "password_session"):
+                                await websocket.close(code=4401, reason="Sign in required")
+                                return
                             call_id = str(_ev_get(ev, "call_id", "") or "")
                             name = str(_ev_get(ev, "name", "") or "")
                             raw_args = _ev_get(ev, "arguments") or {}

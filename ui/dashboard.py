@@ -20,9 +20,7 @@ from dotenv import load_dotenv
 from config.settings import Settings, setup_logging
 from database.community_db import CommunityDB
 from database.db import VideoBrainDB
-from main_pipeline import run_daily_pipeline, run_from_script
 from modules.output_media import list_output_videos
-from modules.media_engine import MissingVisuals
 from modules.analytics_fetcher import AnalyticsFetcher
 from modules.fb_reels import FacebookReelsManager
 from modules.feedback_loop import FeedbackLoop
@@ -139,6 +137,7 @@ MENU_GROUPS = [
             ("intelligence", "YouTube Research", ":material/travel_explore:"),
             ("spy", "Trend Spy & A/B", ":material/trending_up:"),
             ("analytics", "Analytics", ":material/bar_chart:"),
+            ("reports", "Task Reports", ":material/assignment:"),
             ("finance", "Finance", ":material/payments:"),
             ("community", "Suggestions", ":material/forum:"),
         ],
@@ -409,12 +408,6 @@ if active_page == "studio":
     studio_language = st.selectbox("Script & voice language", list(dict.fromkeys([settings.content_language, "Bangla", "English"])),key="studio_language")
     studio_settings = replace(settings,content_language=studio_language,video_skill=skill_key,dry_run=settings.dry_run or render_only,
                               video_profile=profile,transition=transition,footage_only=footage_only)
-    def pause_studio(exc, selected_profile):
-        st.session_state["studio_resume"] = (exc.folder, str(exc))
-        st.session_state["studio_draft_script"] = exc.script
-        st.session_state["studio_draft_topic"] = exc.topic
-        st.session_state["studio_draft_profile"] = selected_profile
-
     c_draft, c_auto = st.columns(2)
     with c_draft:
         draft_btn = st.button("Step 1: Generate Script Only (Edit Before Render)", icon=":material/edit_note:", width="stretch")
@@ -422,12 +415,14 @@ if active_page == "studio":
         auto_btn = st.button("Generate local video" if render_only else "Quick Generate & Publish Video", icon=":material/bolt:", type="primary", width="stretch")
 
     if draft_btn:
-        if not settings.gemini_api_key:
+        from modules.ai_failover import configured_failover_providers
+        from modules.video_providers import VideoBrain
+        if not settings.all_gemini_keys() and not configured_failover_providers(settings):
             st.error("আগে **⚙️ Settings & Keys** ট্যাবে তোমার `Gemini API Key` সেভ করো।")
         else:
             with st.spinner("Generating editable script + YouTube SEO pack..."):
                 try:
-                    brain = GeminiBrain(settings.gemini_api_key, settings.gemini_model, db_path=settings.db_path)
+                    brain = VideoBrain(studio_settings)
                     chosen = custom_topic.strip()
                     if not chosen:
                         chosen = TopicHunter(settings, db, brain).hunt_daily_topic(studio_fmt).selected_topic
@@ -443,25 +438,10 @@ if active_page == "studio":
                     st.exception(exc)
 
     if auto_btn:
-        if not settings.gemini_api_key:
-            st.error("আগে **⚙️ Settings & Keys** ট্যাবে তোমার `Gemini API Key` সেভ করো।")
-        else:
-            with st.spinner(f"Running {studio_fmt}-form pipeline (Script + Voice + Footage/Ken Burns + Captions)..."):
-                try:
-                    summary = run_daily_pipeline(
-                        video_format=studio_fmt,
-                        manual_topic=custom_topic.strip() or None,
-                        settings=studio_settings,
-                    )
-                    st.session_state["studio_last_summary"] = summary
-                    st.session_state.pop("studio_draft_script", None)
-                    st.session_state.pop("studio_last_thumb", None)
-                    st.session_state.pop("studio_resume",None)
-                    st.success(f"Completed {profile} video: **{summary['title']}**")
-                except MissingVisuals as exc:
-                    pause_studio(exc,profile)
-                except Exception as exc:
-                    st.exception(exc)
+        from modules.operations import Ops
+        jid = Ops(studio_settings).enqueue_video(custom_topic,studio_fmt)
+        st.success(f"ভিডিও #{jid} কিউতে আছে। Task Reports থেকে অগ্রগতি দেখুন।")
+        st.session_state.pop("studio_last_summary",None)
 
     # Human-in-the-Loop Script Editor
     draft_obj: GeneratedScript | None = st.session_state.get("studio_draft_script")
@@ -527,26 +507,13 @@ if active_page == "studio":
                     scenes=ed_scenes,
                 )
                 edited._skills = draft_obj._skills
-                with st.spinner("Rendering edited video..."):
-                    try:
-                        summary = run_from_script(
-                            script=edited,
-                            topic=st.session_state.get("studio_draft_topic", edited.title),
-                            settings=replace(studio_settings,video_profile=draft_profile,
-                                             dry_run=True if resume else studio_settings.dry_run),
-                            resume_dir=resume[0] if resume else None,
-                        )
-                    except MissingVisuals as exc:
-                        pause_studio(exc,draft_profile)
-                        st.rerun()
-                    except Exception as exc:
-                        st.error(f"রেন্ডার সম্পন্ন হয়নি · {type(exc).__name__}। অসমাপ্ত রেন্ডার তালিকা দেখুন।")
-                        st.stop()
-                    st.session_state.pop("studio_resume",None)
-                    st.session_state["studio_last_summary"] = summary
-                    st.session_state.pop("studio_draft_script", None)
-                    st.session_state.pop("studio_last_thumb", None)
-                    st.rerun()
+                from modules.operations import Ops
+                options = replace(studio_settings,video_profile=draft_profile,
+                                  dry_run=True if resume else studio_settings.dry_run)
+                jid = Ops(options).enqueue_video(st.session_state.get("studio_draft_topic",edited.title),
+                        edited.format,edited,resume[0] if resume else None)
+                st.success(f"ভিডিও #{jid} কিউতে আছে। Task Reports থেকে অগ্রগতি দেখুন।")
+                st.session_state.pop("studio_last_summary",None)
         with eb2:
             if st.button("Discard Draft", width="stretch"):
                 st.session_state.pop("studio_resume",None)
@@ -1448,13 +1415,15 @@ if active_page == "settings":
                 cred_dir = PROJECT_ROOT / "credentials"
                 cred_dir.mkdir(parents=True, exist_ok=True)
                 sec_dest = cred_dir / "youtube_client_secrets.json"
-                sec_dest.write_bytes(yt_secret_up.getvalue())
+                from modules.youtube_probe import save_secret
+                save_secret(sec_dest,yt_secret_up.getvalue())
                 updates["YOUTUBE_CLIENT_SECRETS_FILE"] = str(sec_dest)
 
             if yt_token_up is not None:
                 tok_dest = PROJECT_ROOT / "credentials" / "youtube_token.json"
                 tok_dest.parent.mkdir(parents=True, exist_ok=True)
-                tok_dest.write_bytes(yt_token_up.getvalue())
+                from modules.youtube_probe import save_secret
+                save_secret(tok_dest,yt_token_up.getvalue())
                 updates["YOUTUBE_TOKEN_FILE"] = str(tok_dest)
 
             save_env_settings(updates)
@@ -1470,12 +1439,10 @@ if active_page == "yt_studio":
 
     studio_eng = AutonomousYouTubeStudio(settings=settings)
     st.subheader(":material/movie_edit: Autonomous AI YouTube Studio")
-    st.caption(
-        "End-to-end autonomous YouTube production pipeline: Research (0–100 Opportunity Score) → 10-Part Script → "
-        "Storyboard → Licensed Footage Manifest → Subtitles (SRT/VTT/JSON) → 3 Scored Thumbnails → 3–5 Shorts → "
-        "SEO Metadata → >=90/100 Pre-Publishing QA Gate → 16-Folder Project Workspace."
-    )
+    st.caption("চ্যানেলের নিশ অনুযায়ী সাম্প্রতিক বিষয় যাচাই, স্ক্রিপ্ট, ভয়েস, সাবটাইটেল ও ভিডিও তৈরি। প্রকাশের আগে মান ও অনুমোদিত ফুটেজ পরীক্ষা করা হয়।")
 
+    from ui.studio_schedule import schedule
+    schedule(settings)
     ys_c1, ys_c2 = st.columns([1.1, 1.3])
     with ys_c1:
         st.markdown("#### 📺 Channel Profile & Production Launch")
@@ -1485,7 +1452,7 @@ if active_page == "yt_studio":
             ys_lang = st.selectbox("Content Language", ["Bangla", "English"], index=0 if "bangla" in settings.content_language.lower() else 1)
             ys_mode = st.selectbox(
                 "Publishing Mode",
-                list(PUBLISHING_MODES),
+                [m for m in PUBLISHING_MODES if m != "fully_autonomous"],
                 index=1,
                 format_func=lambda m: {"draft": "Draft Mode", "approval_required": "Approval Required Mode", "fully_autonomous": "Fully Autonomous Mode"}.get(m, m),
             )
@@ -1493,47 +1460,39 @@ if active_page == "yt_studio":
             ys_playlist = st.text_input("YouTube Playlist ID (Optional)", placeholder="PLxxxxxxxxxxxx")
             ys_publish_at = st.text_input("Schedule publishAt ISO-8601 (Optional)", placeholder="2027-01-05T14:00:00Z")
             ys_render = st.checkbox("🎬 Render Real Media (Multi-Scene xfade + BGM Ducking + 1080p MP4 -14 LUFS + 3 PNG Thumbnails + 3 Captioned Shorts)", value=True)
+            st.caption("Draft and approval modes keep files local. Use Channel settings above for authorized automatic uploads.")
+            st.caption(f"Channel ID: {settings.youtube_channel_id or 'unset'} · {'Dry run' if settings.dry_run else 'Live'}")
             if st.form_submit_button("🚀 Run Autonomous YouTube Studio Pipeline", type="primary", width="stretch"):
-                studio_eng.upsert_channel(channel_name=ys_ch, niche=ys_niche, language=ys_lang, publishing_mode=ys_mode)
-                with st.spinner("Executing full autonomous production pipeline, media rendering & >=90/100 QA gate..."):
-                    rep = studio_eng.run_project(
-                        topic=ys_topic,
-                        channel_name=ys_ch,
-                        language=ys_lang,
-                        publishing_mode=ys_mode,
-                        render_media=ys_render,
-                        playlist_id=ys_playlist.strip(),
-                        publish_at=ys_publish_at.strip(),
-                    )
-                st.success(
-                    f"✅ Project `{rep['project_id']}` -> **{rep['publishing_status']}** | "
-                    f"Opportunity: **{rep['topic_opportunity_score']}/100** | QA Gate: **{rep['final_quality_score']}/100** | "
-                    f"Shorts: **{rep['shorts_generated']}**"
-                )
-                if rep.get("published_url"):
-                    st.markdown(f"📺 **Published on YouTube:** {rep['published_url']}")
-                st.caption(f"📁 16-Folder Workspace: `{rep['project_dir']}`")
-                st.rerun()
+                from modules.operations import Ops
+                try:
+                    jid = Ops(settings).enqueue_studio(ys_topic, channel_name=ys_ch, niche=ys_niche,
+                        language=ys_lang, publishing_mode=ys_mode, render_media=ys_render,
+                        playlist_id=ys_playlist.strip(), publish_at=ys_publish_at.strip())
+                    st.success(f"Queued #{jid}. Track stages and retries under System health & jobs.")
+                except ValueError as exc:
+                    st.error(str(exc))
 
     with ys_c2:
         st.markdown("#### 📊 Recent Studio Projects, Media & QA Reports")
-        projs = studio_eng.list_projects(limit=20)
+        query = st.text_input("Search by channel, topic or project ID").strip().casefold()
+        page = st.number_input("ভিডিও আর্কাইভ · পৃষ্ঠা",min_value=1,value=1,key="studio_archive_"+query)
+        with studio_eng.connect() as conn:
+            projs = [dict(r) for r in conn.execute("""
+                SELECT * FROM yt_studio_projects WHERE instr(lower(channel_name||' '||topic||' '||project_id),?)>0
+                ORDER BY updated_at DESC,project_id DESC LIMIT 20 OFFSET ?""",(query,(page-1)*20))]
         if not projs:
-            st.info("No Autonomous YouTube Studio projects yet. Launch your first production on the left.")
+            st.info("এই পৃষ্ঠায় কোনো ভিডিও পাওয়া যায়নি।")
         else:
             for p in projs:
                 with st.expander(
-                    f"{p['project_id']} · {p['status']} · QA {p['qa_score']}/100 · {p['topic'][:55]}",
+                    f"{p['project_id']} · {p['status']} · Files {p['qa_score']}/100 · {p['topic'][:55]}",
                     expanded=False,
                 ):
                     st.markdown(f"**Channel:** {p['channel_name']} | **Mode:** `{p['publishing_mode']}` | **Opportunity Score:** `{p['opportunity_score']}/100`")
                     if p.get("published_url"):
                         st.markdown(f"📺 **YouTube URL:** {p['published_url']}")
                     if p.get("status") in ("BLOCKED", "FAILED"):
-                        if st.button("🔄 Resume from Checkpoint", key=f"resume_{p['project_id']}"):
-                            with st.spinner("Resuming project from checkpoint..."):
-                                studio_eng.resume_project(p["project_id"])
-                            st.rerun()
+                        st.info("Check System health & jobs for pending retries. Verify any unconfirmed upload in YouTube Studio before publishing again.")
                     st.code(p.get("project_dir", ""), language="text")
                     try:
                         rep_data = json.loads(p.get("report_json") or "{}")
@@ -1544,8 +1503,15 @@ if active_page == "yt_studio":
                                 for tc, tf in zip(tcols, tfiles):
                                     tc.image(tf, caption=Path(tf).name, width="stretch")
                             fvid = rep_data.get("final_video_file") or ""
-                            if fvid and Path(fvid).is_file():
-                                st.video(fvid)
+                            if fvid and Path(fvid).is_file() and st.checkbox("মূল ভিডিও চালান",key=f"main_{fvid}"):
+                                captions = Path(fvid).parent.parent/"08-Subtitles"/"subtitles.vtt"
+                                st.video(fvid,subtitles=str(captions) if captions.is_file() else None)
+                            for clip in rep_data.get("short_files",[]):
+                                if Path(clip).is_file() and st.checkbox(Path(clip).name,key=f"play_{clip}"):
+                                    st.video(clip)
+                            for technical in (Path(p["project_dir"])/"15-Quality-Reports").glob("*.technical.json"):
+                                st.caption(technical.name)
+                                st.json(json.loads(technical.read_text(encoding="utf8")))
                             st.json(rep_data)
                     except Exception:
                         pass
@@ -1930,6 +1896,10 @@ if active_page == "multi":
 # ------------------------------------------------------------------------------
 # TAB: Weekly Income, Expense & Executive Analytics PDF / Telegram Report
 # ------------------------------------------------------------------------------
+if active_page == "reports":
+    from ui.task_reports import render_reports
+    render_reports(settings)
+
 if active_page == "finance":
     from modules.weekly_report import WeeklyReportEngine
 

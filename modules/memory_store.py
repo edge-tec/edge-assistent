@@ -88,9 +88,28 @@ class AssistantMemoryStore:
         with self.connect() as conn:
             conn.execute("DELETE FROM assistant_memory WHERE id = ?", (fact_id,))
 
-    def render_for_prompt(self, limit: int = 30) -> str:
+    def search(self, query: str, limit: int = 10):
+        import unicodedata
+        def normalize(value):
+            return unicodedata.normalize("NFC", value).casefold()
+        terms = {normalize(t.strip(".,!?।")) for t in query.split() if len(t) > 1}
+        terms.discard("")
+        if not terms:
+            return []
+        def score(row):
+            key, value = normalize(row["fact_key"]), normalize(row["fact_value"])
+            return sum(4 if term in key else 1 if term in value else 0 for term in terms)
+        ranked = [(score(row), row) for row in self.list_facts(-1)]
+        ranked.sort(key=lambda pair: pair[0], reverse=True)
+        return [row for weight, row in ranked if weight][:limit]
+
+    def render_for_prompt(self, limit: int = 30, query: str = "") -> str:
         """Format all saved long-term memory facts for instant injection into Edge Assistant prompts."""
         facts = self.list_facts(limit=limit)
+        if query.strip():
+            relevant = self.search(query, limit)
+            seen = {row["id"] for row in relevant}
+            facts = (relevant + [row for row in facts if row["id"] not in seen])[:limit]
         if not facts:
             return ""
         import json

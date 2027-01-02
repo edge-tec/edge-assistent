@@ -76,7 +76,9 @@ def local_reply(tools,text,history):
             if len(value)>120 or re.search(r"(?:পাসওয়ার্ড|ওটিপি|পিন কোড|password|api key|token|\d{6})",value,re.I):
                 tools.triggered_actions.append("memory_rejected")
                 return ["সংক্ষিপ্ত তথ্য দিন। পাসওয়ার্ড বা গোপন কোড দেবেন না।"]
-            tools.remember_fact("personal",key,value)
+            result = tools.remember_fact("personal",key,value)
+            if result.get("status") == "saved":
+                return [f"আপনার {key} সেভ করেছি।"]
             return [f"আপনার {key} সেভ করতে নিচের কার্ডে তথ্যটি দেখে অনুমোদন দিন।"]
 
     resolved=followup(phrase,history)

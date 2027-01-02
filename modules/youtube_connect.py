@@ -26,6 +26,7 @@ from modules import access
 from config.settings import Settings
 from modules.video_calendar import Calendar, account_path
 from scripts.auth_youtube import YOUTUBE_ALL_SCOPES
+from modules.youtube_probe import checked_token, save_secret
 
 logger = logging.getLogger("modules.youtube_connect")
 
@@ -357,6 +358,8 @@ def _fetch_authenticated_channel_info(creds: Any) -> dict[str, Any]:
     items = res.get("items") or []
     if not items:
         return {"channel_id": "", "title": "YouTube Account (No Channel Yet)", "handle": "", "avatar_url": "", "subscribers": 0, "video_count": 0, "view_count": 0}
+    if len(items)!=1:
+        raise ValueError("Select a single YouTube channel")
     ch = items[0]
     snip = ch.get("snippet", {})
     stats = ch.get("statistics", {})
@@ -393,7 +396,7 @@ def complete_web_oauth(state: str, code: str, settings: Settings) -> dict[str, A
     creds = flow.credentials
     token_json = creds.to_json()
 
-    info = _fetch_authenticated_channel_info(creds)
+    info = checked_token(creds,settings.youtube_channel_id if meta["make_default"] else "")
     channel_id = info.get("channel_id", "")
     if not channel_id:
         raise ValueError("Authenticated Google account has no YouTube channel.")
@@ -402,14 +405,9 @@ def complete_web_oauth(state: str, code: str, settings: Settings) -> dict[str, A
     saved_path: Path | None = None
     account_key = "default"
     if meta["make_default"] or not settings.youtube_token_file.is_file():
-        DEFAULT_TOKEN_PATH.parent.mkdir(parents=True, exist_ok=True)
-        DEFAULT_TOKEN_PATH.write_text(token_json, encoding="utf-8")
-        try:
-            DEFAULT_TOKEN_PATH.chmod(0o600)
-        except OSError:
-            pass
-        saved_path = DEFAULT_TOKEN_PATH
-        updates = {"YOUTUBE_TOKEN_FILE": str(DEFAULT_TOKEN_PATH)}
+        saved_path = Path(settings.youtube_token_file).resolve()
+        save_secret(saved_path,token_json)
+        updates = {"YOUTUBE_TOKEN_FILE": str(saved_path)}
         if channel_id:
             updates["YOUTUBE_CHANNEL_ID"] = channel_id
         _persist_env_updates(updates)
@@ -430,9 +428,10 @@ def complete_web_oauth(state: str, code: str, settings: Settings) -> dict[str, A
 # Option 4: Live Channel Preview, Scope Check, Test Connection & Disconnect
 # ==============================================================================
 def _summarize_scopes(scopes: list[str] | tuple[str, ...] | None) -> dict[str, bool]:
-    joined = " ".join(scopes or []).lower()
+    joined = set(scopes.split() if isinstance(scopes,str) else scopes or ())
+    joined = {x.removeprefix("https://www.googleapis.com/auth/") for x in joined}
     return {
-        "upload": "youtube.upload" in joined or "youtube.force-ssl" in joined,
+        "upload": bool(joined & {"youtube","youtube.upload","youtube.force-ssl"}),
         "analytics": "yt-analytics.readonly" in joined,
         "comments": "youtube.force-ssl" in joined,
     }
@@ -463,10 +462,10 @@ def inspect_youtube_connection(settings: Settings, live_check: bool = True) -> d
                 from google.auth.transport.requests import Request
                 from google.oauth2.credentials import Credentials
 
-                creds = Credentials.from_authorized_user_file(str(token_path), scopes=YOUTUBE_ALL_SCOPES)
+                creds = Credentials.from_authorized_user_file(str(token_path))
                 if creds.expired and creds.refresh_token:
                     creds.refresh(Request())
-                    token_path.write_text(creds.to_json(), encoding="utf-8")
+                    save_secret(token_path,creds.to_json())
                 info = _fetch_authenticated_channel_info(creds)
                 if not info.get("channel_id") or (result["channel_id"] and result["channel_id"] != info["channel_id"]):
                     raise ValueError("Unexpected YouTube channel")
