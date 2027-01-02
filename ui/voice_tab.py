@@ -1375,6 +1375,7 @@ LIVE_VOICE_WIDGET_HTML = """
                 <span>Hands-free</span>
               </button>
               <button id="sendNowBtn" class="btn btn-send"><span>পাঠাও</span></button>
+              <button id="muteMicBtn" class="btn btn-secondary" style="display:none;"><span>🔇 Mute Mic</span></button>
               <button id="interruptBtn" class="btn btn-interrupt"><span>থামিয়ে বলুন</span></button>
               <button id="stopBtn" class="btn btn-stop"><span>থামাও</span></button>
             </div>
@@ -1616,6 +1617,7 @@ const waveCtx = waveCanvas.getContext("2d");
 const orbCore = document.querySelector(".orb-core");
 const startBtn = document.getElementById("startBtn");
 const sendNowBtn = document.getElementById("sendNowBtn");
+const muteMicBtn = document.getElementById("muteMicBtn");
 const interruptBtn = document.getElementById("interruptBtn");
 const stopBtn = document.getElementById("stopBtn");
 const bargeToggleBtn = document.getElementById("bargeToggleBtn");
@@ -1691,6 +1693,10 @@ let streamFinished = true;
 let activeAbort = null;
 let lastActivityMs = Date.now();
 let liveWatchdogTimer = null;
+let micMuted = false;
+let _hfMediaDest = null;
+let _hfBgAudioEl = null;
+let _hfSilentOsc = null;
 
 // --- 60fps Audio-Reactive Gemini Live Waveform & Orb Pulse ---
 let wavePhase = 0;
@@ -1803,10 +1809,82 @@ async function ensureAudioContextUnlocked() {
   if (!outAnalyser) {
     outAnalyser = audioCtx.createAnalyser();
     outAnalyser.fftSize = 256;
-    outAnalyser.connect(audioCtx.destination);
+    // Route Hands-Free audio through a live <audio> MediaStream element so minimized tabs & locked screens keep playing smoothly!
+    let routedBg = false;
+    try {
+      if (audioCtx.createMediaStreamDestination) {
+        _hfMediaDest = audioCtx.createMediaStreamDestination();
+        outAnalyser.connect(_hfMediaDest);
+        if (!_hfBgAudioEl) {
+          _hfBgAudioEl = document.createElement("audio");
+          _hfBgAudioEl.autoplay = true;
+          _hfBgAudioEl.playsInline = true;
+          _hfBgAudioEl.style.display = "none";
+          document.body.appendChild(_hfBgAudioEl);
+        }
+        _hfBgAudioEl.srcObject = _hfMediaDest.stream;
+        _hfBgAudioEl.play().catch(() => {});
+        if (!_hfSilentOsc) {
+          const osc = audioCtx.createOscillator();
+          const g = audioCtx.createGain();
+          g.gain.value = 0.00008;
+          osc.frequency.value = 40;
+          osc.connect(g);
+          g.connect(_hfMediaDest);
+          osc.start();
+          _hfSilentOsc = osc;
+        }
+        routedBg = true;
+      }
+    } catch (e) {
+      routedBg = false;
+    }
+    if (!routedBg) {
+      outAnalyser.connect(audioCtx.destination);
+    }
   }
   if (audioCtx.state === "suspended") {
-    await audioCtx.resume();
+    await audioCtx.resume().catch(() => {});
+  }
+  if (_hfBgAudioEl && _hfBgAudioEl.paused) {
+    _hfBgAudioEl.play().catch(() => {});
+  }
+}
+
+function applyMicMuteState() {
+  const applyStream = (st) => {
+    if (!st) return;
+    st.getAudioTracks().forEach((t) => { t.enabled = !micMuted; });
+  };
+  applyStream(micStream);
+  applyStream(filteredMic);
+  applyStream(liveMicStream);
+  if (muteMicBtn) {
+    muteMicBtn.style.display = (liveMode || geminiLiveActive) ? "inline-flex" : "none";
+    muteMicBtn.innerHTML = micMuted ? "<span>🎙️ Unmute Mic</span>" : "<span>🔇 Mute Mic</span>";
+    muteMicBtn.style.background = micMuted ? "linear-gradient(135deg,#DC2626,#991B1B)" : "";
+    muteMicBtn.style.color = micMuted ? "#fff" : "";
+  }
+}
+
+function toggleMicMute() {
+  if (!liveMode && !geminiLiveActive) return;
+  micMuted = !micMuted;
+  applyMicMuteState();
+  if (micMuted) {
+    if (liveMode) {
+      clearInterval(vadTimer);
+      discardRecorder();
+    }
+    if (!isPlayingQueue) {
+      setState("", "🔇 মাইক্রোফোন মিউট করা আছে — কথা বলতে Unmute Mic চাপুন (অ্যাসিস্ট্যান্ট ব্যাকগ্রাউন্ডে সক্রিয় আছে)");
+    }
+  } else {
+    if (liveMode && !isBusy && !isPlayingQueue) {
+      beginListeningTurn();
+    } else if (geminiLiveActive) {
+      setState("listening", "🎙️ মাইক্রোফোন আনমিউট হয়েছে — সরাসরি বাংলায় কথা বলুন...");
+    }
   }
 }
 
@@ -2108,18 +2186,22 @@ async function startLiveMode() {
     }, 1000);
     startBtn.style.display = "none";
     stopBtn.style.display = "inline-block";
+    micMuted = false;
+    applyMicMuteState();
     lastActivityMs = Date.now();
     clearInterval(liveWatchdogTimer);
     liveWatchdogTimer = setInterval(() => {
       if (!liveMode || disconnected) return;
+      if (audioCtx && audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
+      if (_hfBgAudioEl && _hfBgAudioEl.paused) _hfBgAudioEl.play().catch(() => {});
       const idleMs = Date.now() - lastActivityMs;
       if (isBusy && !isPlayingQueue && idleMs > 30000) {
         // Self-heal: stream or network stalled >30s with zero activity
         stopPlayback();
         isBusy = false;
         lastActivityMs = Date.now();
-        beginListeningTurn();
-      } else if (!isBusy && !isPlayingQueue && (!mediaRecorder || mediaRecorder.state !== "recording")) {
+        if (!micMuted) beginListeningTurn();
+      } else if (!micMuted && !isBusy && !isPlayingQueue && (!mediaRecorder || mediaRecorder.state !== "recording")) {
         // Self-heal: mic stopped unexpectedly while idle in liveMode
         beginListeningTurn();
       }
@@ -2158,11 +2240,13 @@ function stopLiveMode() {
   sendNowBtn.style.display = "none";
   interruptBtn.style.display = "none";
   stopBtn.style.display = "none";
+  micMuted = false;
+  applyMicMuteState();
   setState("", "লাইভ ভয়েস বন্ধ করা হয়েছে — আবার কথা বলতে ক্লিক করো");
 }
 
 function beginListeningTurn() {
-  if (!liveMode || !micStream || isBusy || disconnected || mediaRecorder?.state === "recording") return;
+  if (!liveMode || !micStream || isBusy || disconnected || micMuted || mediaRecorder?.state === "recording") return;
   loudFrames = 0;
   const turnStart = Date.now();
   let noiseFloor = 0.004;
@@ -2406,6 +2490,7 @@ async function sendText(text) {
 
 startBtn.addEventListener("click", startLiveMode);
 stopBtn.addEventListener("click", stopLiveMode);
+if (muteMicBtn) muteMicBtn.addEventListener("click", toggleMicMute);
 interruptBtn.addEventListener("click", interruptAndListen);
 bargeToggleBtn.addEventListener("click", () => {
   bargeInEnabled = !bargeInEnabled;
@@ -2425,6 +2510,13 @@ orbBtn.addEventListener("click", () => {
   }
 });
 document.addEventListener("keydown", (e) => {
+  if (e.code === "KeyM" && document.activeElement.tagName !== "INPUT" && document.activeElement.tagName !== "TEXTAREA") {
+    if (liveMode || geminiLiveActive) {
+      e.preventDefault();
+      toggleMicMute();
+    }
+    return;
+  }
   if (e.code === "Space" && document.activeElement.tagName !== "INPUT" && document.activeElement.tagName !== "TEXTAREA") {
     if (isPlayingQueue || isBusy) {
       e.preventDefault();
@@ -3100,8 +3192,8 @@ async function acquireVoiceKeepAlive(titleText) {
         if (_liveBgAudioEl) _liveBgAudioEl.play().catch(() => {});
       });
       navigator.mediaSession.setActionHandler("pause", () => {
-        if (geminiLiveActive) stopGeminiLiveCall("📞 লক-স্ক্রিন থেকে কল শেষ করা হয়েছে।");
-        else if (liveMode) stopLiveMode();
+        // On lock screen / Bluetooth tap, toggle Mic Mute instead of dropping the live session
+        if (geminiLiveActive || liveMode) toggleMicMute();
       });
       navigator.mediaSession.setActionHandler("stop", () => {
         if (geminiLiveActive) stopGeminiLiveCall("📞 লক-স্ক্রিন থেকে কল শেষ করা হয়েছে।");
@@ -3127,10 +3219,13 @@ function releaseVoiceKeepAlive() {
 
 document.addEventListener("visibilitychange", () => {
   if (geminiLiveActive || liveMode) {
+    // Keep audio contexts & background <audio> engines alive both when minimized/screen-off AND when returning
     if (livePlayCtx && livePlayCtx.state === "suspended") livePlayCtx.resume().catch(() => {});
     if (liveCaptureCtx && liveCaptureCtx.state === "suspended") liveCaptureCtx.resume().catch(() => {});
     if (audioCtx && audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
     if (_liveBgAudioEl && _liveBgAudioEl.paused) _liveBgAudioEl.play().catch(() => {});
+    if (_hfBgAudioEl && _hfBgAudioEl.paused) _hfBgAudioEl.play().catch(() => {});
+    if (_bgKeepAliveEl && _bgKeepAliveEl.paused) _bgKeepAliveEl.play().catch(() => {});
     if (document.visibilityState === "visible") {
       acquireVoiceKeepAlive(geminiLiveActive ? "Edge Assistant · Live Call" : "Hands-Free Bangla Voice");
     }
@@ -3295,6 +3390,8 @@ function stopGeminiLiveCall(reasonText, allowReconnect = false) {
     liveCallBtn.style.background = "";
   }
   if (latencyBadge) latencyBadge.textContent = "Ready";
+  micMuted = false;
+  applyMicMuteState();
   setState("", reasonText || "লাইভ কল শেষ হয়েছে। আবার কথা বলতে কল বাটনে ক্লিক করুন।");
 }
 
@@ -3416,6 +3513,11 @@ async function startGeminiLiveCall() {
           if (!geminiLiveActive || !geminiLiveWs || geminiLiveWs.readyState !== 1) return;
           const samples = ev.inputBuffer.getChannelData(0);
           const pcm16 = downsampleTo16kInt16(samples, liveCaptureCtx.sampleRate);
+          // If user muted microphone, send quiet silence so call stays alive without transmitting mic audio
+          if (micMuted) {
+            geminiLiveWs.send(new Int16Array(pcm16.length).buffer);
+            return;
+          }
           // Echo-guard: while AI is actively speaking through speaker, suppress low/mid echo so it NEVER interrupts itself mid-sentence!
           if (liveAudioNodes.length > 0) {
             let sumSq = 0;
@@ -3428,6 +3530,7 @@ async function startGeminiLiveCall() {
           }
           geminiLiveWs.send(pcm16.buffer);
         };
+        applyMicMuteState();
         source.connect(proc);
         proc.connect(silentGain);
         silentGain.connect(liveCaptureCtx.destination);
