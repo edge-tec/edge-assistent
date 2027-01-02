@@ -1133,6 +1133,12 @@ class HybridVideoEngine:
         voice_mode: str = "",
         preferred_voice_provider: str = "",
         voice_name: str = "",
+        voice_character: str = "",
+        voice_selection_mode: str = "auto",
+        niche: str = "",
+        video_type: str = "long_form_youtube",
+        target_duration_sec: int | None = None,
+        use_year_month_library: bool = False,
         profiles: list[str] | None = None,
         bgm_path: Path | None = None,
         burn_subtitles: bool = True,
@@ -1142,10 +1148,42 @@ class HybridVideoEngine:
         progress_callback: Callable[[int, str], None] | None = None,
     ) -> dict[str, Any]:
         """Execute full HyperFrames + FFmpeg Hybrid Production Pipeline with real QA verification."""
-        pdir = self.ensure_project_workspace(channel_name, project_id)
-        target_profiles = [p for p in (profiles or ["1080p_youtube"]) if p in RENDER_PROFILES] or ["1080p_youtube"]
+        from modules.video_production_core import (
+            PermanentVideosLibrary,
+            ThreeDAnimationComposer,
+            plan_video_duration,
+            select_voice_character,
+            verify_rendered_duration,
+        )
+
+        if use_year_month_library:
+            lib = PermanentVideosLibrary(base_root=self.videos_channels_root.parents[1])
+            pdir = lib.create_project_dir(channel_id=channel_name, niche=niche or "general", project_id=project_id)
+        else:
+            pdir = self.ensure_project_workspace(channel_name, project_id)
+            lib = PermanentVideosLibrary(base_root=self.videos_channels_root.parents[1])
+
         eff_locale = detect_script_locale(" ".join(str(s.get("narration") or "") for s in scenes), locale)
         prim_lang = "bn" if eff_locale.lower().startswith("bn") else "en"
+
+        # Resolve Voice Character (Manual locked or Automatic)
+        resolved_char = select_voice_character(
+            mode=voice_selection_mode,
+            manual_character_id=voice_character,
+            locale=eff_locale,
+            video_type=video_type,
+            niche=niche,
+            provider=preferred_voice_provider or "edge_tts",
+        )
+        eff_voice_name = voice_name or resolved_char.get("voice_id", "")
+        eff_style = style or resolved_char.get("style", "documentary")
+
+        # Resolve duration plan so long-form videos are NEVER truncated into 30s Reels
+        dur_plan = plan_video_duration(target_duration_sec, locale=eff_locale, video_type=video_type) if target_duration_sec else None
+        if not profiles:
+            target_profiles = [dur_plan.recommended_profile] if dur_plan else ["1080p_youtube"]
+        else:
+            target_profiles = [p for p in profiles if p in RENDER_PROFILES] or ["1080p_youtube"]
 
         def _notify(pct: int, stage: str) -> None:
             if progress_callback:
@@ -1185,10 +1223,10 @@ class HybridVideoEngine:
                 scenes,
                 pdir,
                 locale=eff_locale,
-                style=style,
+                style=eff_style,
                 mode=voice_mode,
                 preferred_provider=preferred_voice_provider,
-                voice_name=voice_name,
+                voice_name=eff_voice_name,
             )
             master_vo = Path(voice_res["master_wav"])
             scene_timeline = voice_res["scene_timeline"]
@@ -1222,7 +1260,7 @@ class HybridVideoEngine:
             scene_timeline=scene_timeline,
         )
 
-        # 4. HyperFrames Composition Project Generation
+        # 4. HyperFrames Composition Project Generation (+ Three.js/Blender 3D scene pack when 3D animated)
         _notify(55, "hyperframes_composition")
         hf_res = self.hyperframes.build_project(
             project_dir=pdir,
@@ -1231,6 +1269,14 @@ class HybridVideoEngine:
             aspect=first_aspect,
             fps=RENDER_PROFILES[target_profiles[0]].fps,
         )
+        anim_3d_res: dict[str, Any] | None = None
+        if video_type == "3d_animated":
+            anim_3d_res = ThreeDAnimationComposer().build_3d_project(
+                project_dir=pdir,
+                title=title,
+                scenes=synced_scenes,
+                aspect=first_aspect,
+            )
 
         # Optional live HyperFrames CLI composition render when explicitly enabled & Chrome ready
         hf_video_override: Path | None = None
@@ -1366,6 +1412,38 @@ class HybridVideoEngine:
                 "log_path": str(log_file),
             }
 
+        # Copy primary output to permanent final/final_video.mp4 & save SEO metadata + 3 PNG thumbnails
+        primary_render = rendered_outputs.get(target_profiles[0]) or {}
+        primary_mp4 = Path(primary_render.get("video_path", ""))
+        canonical_final = pdir / "final" / "final_video.mp4"
+        if primary_mp4.is_file() and primary_mp4.resolve() != canonical_final.resolve():
+            canonical_final.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(primary_mp4, canonical_final)
+
+        duration_check = (
+            verify_rendered_duration(primary_mp4, int(target_duration_sec))
+            if (target_duration_sec and primary_mp4.is_file())
+            else None
+        )
+        chapters = [
+            {"scene_id": sc.get("scene_id", ""), "title": sc.get("heading", ""), "duration_sec": sc.get("duration_sec", 0)}
+            for sc in synced_scenes
+        ]
+        seo_res = lib.save_seo_metadata(
+            pdir,
+            title=title,
+            description=f"{title}\n\n{narration_text[:400]}",
+            primary_keyword=title.split(":")[0].strip(),
+            secondary_keywords=[niche or "YouTube", video_type, eff_locale],
+            long_tail_keywords=[f"{title} {eff_locale}", f"{niche or 'guide'} {title}"],
+            tags=[title[:40], niche or "documentary", video_type, eff_locale],
+            hashtags=["#YouTube", "#Documentary" if video_type != "youtube_shorts" else "#Shorts"],
+            chapters=chapters,
+            language=eff_locale,
+            niche=niche,
+        )
+        thumb_res = lib.generate_thumbnails(pdir, headline=title, subtitle=niche or video_type, channel_brand=channel_name.upper())
+
         # Persist complete production metadata snapshot
         meta_file = pdir / "metadata" / "production_summary.json"
         all_passed = all(v["qa"]["passed"] for v in rendered_outputs.values())
@@ -1374,12 +1452,21 @@ class HybridVideoEngine:
             "channel_name": channel_name,
             "project_id": project_id,
             "title": title,
+            "niche": niche,
+            "video_type": video_type,
             "locale": eff_locale,
+            "voice_character": resolved_char,
+            "duration_plan": dur_plan.to_dict() if dur_plan else None,
+            "duration_verification": duration_check,
             "project_dir": str(pdir),
+            "final_video_path": str(canonical_final) if canonical_final.is_file() else str(primary_mp4),
             "voice": voice_res,
             "audio_mix": audio_mix,
             "subtitles": sub_res,
             "hyperframes": hf_res,
+            "animation_3d": anim_3d_res,
+            "seo": seo_res,
+            "thumbnails": thumb_res,
             "renders": rendered_outputs,
             "encoder_capabilities": self.encoder_info,
             "hyperframes_cli": self.hyperframes.cli_info,

@@ -77,13 +77,23 @@ class ScriptGenerator:
         self._db = db
         self._brain = brain
 
-    def generate(self, topic: str, video_format: str = "short") -> GeneratedScript:
+    def generate(
+        self,
+        topic: str,
+        video_format: str = "short",
+        *,
+        target_duration_sec: int | None = None,
+        video_type: str = "",
+    ) -> GeneratedScript:
         """
         Generate a structured script for `topic`.
-        ALWAYS fetches the latest 10 active rules from `ai_learnings` and injects them
-        into the Gemini system prompt before generating.
+        Honors explicit `target_duration_sec` (10s to 60m+) so long-form videos are NEVER truncated to 30-second Reels.
+        ALWAYS fetches the latest 10 active rules from `ai_learnings` and injects them into the system prompt.
         """
-        fmt = "long" if video_format.lower().strip() == "long" else "short"
+        if target_duration_sec is not None and int(target_duration_sec) > 65:
+            fmt = "long"
+        else:
+            fmt = "long" if video_format.lower().strip() == "long" else "short"
         active_learnings = self._db.get_active_learnings(limit=10)
 
         system_lines = [
@@ -111,11 +121,27 @@ class ScriptGenerator:
                 )
             logger.info("Injected %d active ai_learnings rules into script system prompt.", len(active_learnings))
 
-        template = LONG_TEMPLATE if fmt == "long" else SHORT_TEMPLATE
-        if self._settings.video_profile=="reels" and fmt=="short":
-            template = ("Vertical Reel, 20-35 seconds. Write 4 concise scenes, 45-70 spoken words total. "
-                        "Show the result in the first two seconds, demonstrate two steps, then end with "
-                        "a short call to action that loops naturally back to the opening.")
+        if target_duration_sec is not None and int(target_duration_sec) >= 10:
+            dur_s = int(target_duration_sec)
+            is_bn = self._settings.content_language.lower() in ("bangla", "bengali", "bn", "বাংলা")
+            wpm = 130 if is_bn else 145
+            target_words = max(25, int(round((dur_s / 60.0) * wpm)))
+            scene_count = max(2, min(60, int(round(dur_s / (8 if dur_s <= 60 else 25)))))
+            words_per_scene = max(12, target_words // scene_count)
+            template = (
+                f"Format: {'Long Form horizontal video' if fmt == 'long' else 'Short Form vertical video'} "
+                f"({video_type or fmt}).\n"
+                f"STRICT TARGET DURATION: {dur_s} seconds (~{dur_s / 60.0:.1f} minutes).\n"
+                f"Required spoken word count: approximately {target_words} words across {scene_count} distinct scenes "
+                f"(~{words_per_scene} spoken words per scene).\n"
+                "Do NOT compress this into a 30-second Reel. Write complete, well-paced chapters with zero filler."
+            )
+        else:
+            template = LONG_TEMPLATE if fmt == "long" else SHORT_TEMPLATE
+            if self._settings.video_profile=="reels" and fmt=="short":
+                template = ("Vertical Reel, 20-35 seconds. Write 4 concise scenes, 45-70 spoken words total. "
+                            "Show the result in the first two seconds, demonstrate two steps, then end with "
+                            "a short call to action that loops naturally back to the opening.")
         system_lines.append("Choose concrete search cues for each shot: visible subject plus action. "
                             "Keep the fallback on the same subject, vary angles, and avoid repeating footage.")
         prompt = (

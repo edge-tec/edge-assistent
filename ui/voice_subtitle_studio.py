@@ -46,9 +46,11 @@ def render_voice_subtitle_render_studio(
     tabs = st.tabs(
         [
             "🎙️ Voice Engine & Preview",
+            "🎭 Characters, Niche Lock & Schedules",
             "📖 Pronunciation Dictionary",
             "📝 Dual Subtitles & Whisper QA",
             "🎬 HyperFrames + FFmpeg Render Studio",
+            "📘 Facebook Approval Queue",
             "🔑 Voice & Render Keys",
         ]
     )
@@ -164,9 +166,121 @@ def render_voice_subtitle_render_studio(
                 st.json(last_prev["qa"])
 
     # ------------------------------------------------------------------
-    # TAB 2: Persistent Pronunciation Dictionary (bn-BD & English)
+    # TAB 2: Voice Character Studio, Connected Channel Niche Lock & Daily Morning/Night Scheduler
     # ------------------------------------------------------------------
     with tabs[1]:
+        from modules.video_production_core import (
+            DURATION_PRESETS_SEC,
+            VIDEO_PRODUCTION_TYPES,
+            VOICE_CHARACTER_CATALOG,
+            ChannelNicheLockManager,
+            ChannelPublishingScheduler,
+            plan_video_duration,
+        )
+
+        niche_mgr = ChannelNicheLockManager(settings)
+        sched_mgr = ChannelPublishingScheduler(settings)
+
+        st.markdown("#### 🎭 Voice Character Studio (Manual or Automatic)")
+        cur_def = niche_mgr.get_default_voice_character("global") or {}
+        vc1, vc2, vc3 = st.columns(3)
+        vc_mode = vc1.radio("Selection Mode", ["manual", "auto"], index=0 if cur_def.get("mode") != "auto" else 1, horizontal=True, key="vc_mode_sel")
+        vc_char = vc2.selectbox(
+            "Voice Character",
+            list(VOICE_CHARACTER_CATALOG.keys()),
+            format_func=lambda k: VOICE_CHARACTER_CATALOG[k]["label"],
+            key="vc_char_sel",
+        )
+        vc_loc = vc3.selectbox("Default Language", ["bn-BD", "bn-IN", "en-US", "en-GB", "en-AU"], key="vc_loc_sel")
+        if st.button("💾 Save Default Voice Character", type="primary", key="vc_save_btn"):
+            saved = niche_mgr.save_default_voice_character(
+                scope_key="global",
+                mode=vc_mode,
+                character_id=vc_char,
+                locale=vc_loc,
+                style=VOICE_CHARACTER_CATALOG[vc_char]["style"],
+                speed=VOICE_CHARACTER_CATALOG[vc_char]["speed"],
+                stability=VOICE_CHARACTER_CATALOG[vc_char]["stability"],
+            )
+            st.success(f"✅ Default voice saved: `{saved['character_id']}` ({saved['mode']} · {saved['locale']})")
+
+        st.divider()
+        st.markdown("#### 🔒 Connected YouTube Channel Niche Lock")
+        nl1, nl2, nl3 = st.columns(3)
+        nl_cid = nl1.text_input("Channel ID", value=settings.youtube_channel_id or "main_channel", key="nl_cid")
+        nl_name = nl2.text_input("Channel Name", value="Main YouTube Channel", key="nl_name")
+        nl_niche = nl3.text_input("Locked Primary Niche", value=settings.channel_niche, key="nl_niche")
+        nl4, nl5, nl6 = st.columns(3)
+        nl_subs = nl4.text_input("Approved Sub-Niches (comma-separated)", value="AI Automation, Tech Documentary", key="nl_subs")
+        nl_dur = nl5.selectbox("Default Duration", list(DURATION_PRESETS_SEC.keys()), index=5, key="nl_dur")
+        nl_vtype = nl6.selectbox("Default Video Type", list(VIDEO_PRODUCTION_TYPES.keys()), key="nl_vtype")
+        nl_auth = st.checkbox("Authorize changing existing locked niche (owner only)", value=False, key="nl_auth")
+        if st.button("🔒 Save Channel Niche Lock", type="primary", key="nl_save_btn"):
+            try:
+                saved_ch = niche_mgr.save_channel_config(
+                    channel_id=nl_cid.strip(),
+                    channel_name=nl_name.strip(),
+                    primary_niche=nl_niche.strip(),
+                    approved_sub_niches=[x.strip() for x in nl_subs.split(",") if x.strip()],
+                    default_duration_sec=DURATION_PRESETS_SEC[nl_dur],
+                    default_video_type=nl_vtype,
+                    default_language=vc_loc,
+                    default_voice_character=vc_char,
+                    owner_authorized_niche_change=nl_auth,
+                )
+                st.success(f"🔒 Locked channel `{saved_ch['channel_id']}` to niche **{saved_ch['primary_niche']}** ({nl_dur})")
+            except Exception as exc:
+                st.error(str(exc))
+
+        st.divider()
+        st.markdown("#### ⏰ Permanent Daily Channel Publishing Scheduler (Morning 06:00 / Night 22:00)")
+        sc1, sc2, sc3, sc4 = st.columns(4)
+        sc_label = sc1.text_input("Schedule Label", value="Morning Documentary", key="sc_label")
+        sc_time = sc2.text_input("Publish Time (HH:MM 24h)", value="06:00", key="sc_time")
+        sc_tz = sc3.text_input("Timezone", value="Asia/Dhaka", key="sc_tz")
+        sc_dur = sc4.selectbox("Video Duration", list(DURATION_PRESETS_SEC.keys()), index=5, key="sc_dur")
+        if st.button("➕ Add Permanent YouTube Auto-Publish Schedule", type="primary", key="sc_add_btn"):
+            try:
+                srec = sched_mgr.create_schedule(
+                    channel_id=nl_cid.strip() or "main_channel",
+                    label=sc_label.strip(),
+                    publish_time_hhmm=sc_time.strip(),
+                    timezone_name=sc_tz.strip(),
+                    duration_sec=DURATION_PRESETS_SEC[sc_dur],
+                    video_type=nl_vtype,
+                    language=vc_loc,
+                    voice_character=vc_char,
+                    auto_publish_youtube=True,
+                )
+                st.success(f"✅ Scheduled `{srec['label']}` daily at `{srec['publish_time_hhmm']} {srec['timezone_name']}` (auto lead time: {srec['lead_time_minutes']} min; Facebook auto-upload permanently OFF)")
+                st.rerun()
+            except Exception as exc:
+                st.error(str(exc))
+
+        existing_scheds = sched_mgr.list_schedules()
+        if existing_scheds:
+            st.dataframe(
+                [
+                    {
+                        "Label": s["label"],
+                        "Channel": s["channel_id"],
+                        "Publish Time": f"{s['publish_time_hhmm']} ({s['timezone_name']})",
+                        "Duration": f"{s['duration_sec']}s",
+                        "Lead Time": f"{s['lead_time_minutes']} min",
+                        "Type": s["video_type"],
+                        "YouTube Auto": "✅ Yes" if s["auto_publish_youtube"] else "No",
+                        "Facebook Auto": "🔒 Manual Approval Only",
+                    }
+                    for s in existing_scheds
+                ],
+                width="stretch",
+                hide_index=True,
+            )
+
+    # ------------------------------------------------------------------
+    # TAB 3: Persistent Pronunciation Dictionary (bn-BD & English)
+    # ------------------------------------------------------------------
+    with tabs[2]:
         st.markdown("#### 📖 Persistent Bengali (bn-BD) & English Pronunciation Dictionary")
         st.caption(f"Stored permanently at `{pdict.path}` — applied automatically before every voiceover generation.")
         d_loc = st.radio("Dictionary Language", ["bn-BD", "en"], horizontal=True, key="pd_locale")
@@ -191,9 +305,9 @@ def render_voice_subtitle_render_studio(
                 st.rerun()
 
     # ------------------------------------------------------------------
-    # TAB 3: Dual-Language Subtitle Studio & Whisper QA
+    # TAB 4: Dual-Language Subtitle Studio & Whisper QA
     # ------------------------------------------------------------------
-    with tabs[2]:
+    with tabs[3]:
         st.markdown("#### 📝 Whisper Dual-Language Subtitle Studio (Bangla + English)")
         backends = sub_eng.available_backends()
         st.dataframe(
@@ -249,9 +363,10 @@ def render_voice_subtitle_render_studio(
                     dcols[i % 3].download_button(f"📥 {fname}", data=fp.read_bytes(), file_name=fname, key=f"dl_{fname}_{pdir.name}")
 
     # ------------------------------------------------------------------
-    # TAB 4: HyperFrames + FFmpeg Hybrid Rendering Studio
+    # TAB 5: HyperFrames + FFmpeg Hybrid Rendering Studio
     # ------------------------------------------------------------------
-    with tabs[3]:
+    with tabs[4]:
+        from modules.video_production_core import DURATION_PRESETS_SEC, VIDEO_PRODUCTION_TYPES, plan_video_duration
         hf_info = detect_hyperframes_cli()
         ff_info = detect_ffmpeg_encoders(settings.ffmpeg_hwaccel)
         rc1, rc2, rc3, rc4 = st.columns(4)
@@ -270,6 +385,17 @@ def render_voice_subtitle_render_studio(
         h_style = hc4.selectbox("Voice Style", list(NARRATION_STYLE_PRESETS.keys()), key="hyb_style")
         h_profiles = hc5.multiselect("Output Render Profiles", list(RENDER_PROFILES.keys()), default=["720p_preview"], key="hyb_profiles")
         h_burn = hc6.checkbox("Burn Styled ASS Subtitles", value=True, key="hyb_burn")
+
+        hc7, hc8, hc9 = st.columns(3)
+        h_vtype = hc7.selectbox("Video Production Type (17 Modes)", list(VIDEO_PRODUCTION_TYPES.keys()), key="hyb_vtype")
+        h_dur_preset = hc8.selectbox("Target Duration", list(DURATION_PRESETS_SEC.keys()), index=5, key="hyb_dur_preset")
+        h_custom_dur = hc9.number_input("Or Custom Duration (seconds, 0 = use preset)", min_value=0, max_value=7200, value=0, step=30, key="hyb_custom_dur")
+        eff_dur_sec = int(h_custom_dur) if int(h_custom_dur) >= 10 else DURATION_PRESETS_SEC[h_dur_preset]
+        dplan = plan_video_duration(eff_dur_sec, locale=h_locale, video_type=h_vtype)
+        st.caption(
+            f"⏱️ Duration Plan: **{eff_dur_sec}s ({eff_dur_sec/60:.1f} min)** · Target Words: **{dplan.target_word_count}** · "
+            f"Recommended Scenes: **{dplan.scene_count}** · Aspect: **{dplan.recommended_aspect}**"
+        )
 
         scenes_json_default = json.dumps(
             [
@@ -309,6 +435,9 @@ def render_voice_subtitle_render_studio(
                     scenes=parsed_scenes,
                     locale=h_locale,
                     style=h_style,
+                    video_type=h_vtype,
+                    target_duration_sec=eff_dur_sec,
+                    use_year_month_library=True,
                     profiles=h_profiles or ["720p_preview"],
                     burn_subtitles=h_burn,
                     progress_callback=lambda pct, stg: prog_bar.progress(min(100, pct), text=f"Stage: {stg} ({pct}%)"),
@@ -334,9 +463,42 @@ def render_voice_subtitle_render_studio(
                         st.json(rinfo["qa"])
 
     # ------------------------------------------------------------------
-    # TAB 5: Voice & Hybrid Render Provider Keys
+    # TAB 6: Mandatory Facebook Manual Approval Queue
     # ------------------------------------------------------------------
-    with tabs[4]:
+    with tabs[5]:
+        from modules.fb_approval_gateway import FacebookManualApprovalGateway
+
+        fb_gw = FacebookManualApprovalGateway(settings)
+        st.markdown("#### 📘 Facebook Video Manual Approval Queue (Mandatory Backend Restriction)")
+        st.info(
+            "Facebook-এ কোনো ভিডিও বা Reel কখনোই স্বয়ংক্রিয়ভাবে আপলোড হবে না। প্রতিটি ভিডিওর সঠিক ভার্সন (SHA-256) ও টার্গেট পেজ যাচাই করে "
+            "আপনি সরাসরি **Approve** করলেই কেবল আপলোড অনুমোদিত হবে। (Messenger ও Comment অটো-রিপ্লাই আগের মতোই সচল থাকবে।)"
+        )
+        queue_items = fb_gw.list_queue(limit=50)
+        if not queue_items:
+            st.caption("No videos currently awaiting Facebook approval.")
+        else:
+            for item in queue_items:
+                with st.container(border=True):
+                    st.markdown(f"**{item['title']}** — Status: `{item['status']}` · Page: `{item['target_page_id']}`")
+                    st.caption(f"Approval ID: `{item['approval_id']}` · SHA-256: `{item['video_sha256'][:16]}...` · File: `{item['video_path']}`")
+                    if Path(item["video_path"]).is_file():
+                        st.video(item["video_path"])
+                    if item["status"] == "PENDING_APPROVAL":
+                        b1, b2 = st.columns(2)
+                        if b1.button("✅ Approve Exact Video for Facebook", type="primary", key=f"fb_ok_{item['approval_id']}"):
+                            fb_gw.approve(item["approval_id"], approved_by="owner")
+                            st.success(f"Approved `{item['approval_id']}`!")
+                            st.rerun()
+                        if b2.button("❌ Reject", key=f"fb_no_{item['approval_id']}"):
+                            fb_gw.reject(item["approval_id"], reason="Owner rejected from dashboard")
+                            st.warning(f"Rejected `{item['approval_id']}`")
+                            st.rerun()
+
+    # ------------------------------------------------------------------
+    # TAB 7: Voice & Hybrid Render Provider Keys
+    # ------------------------------------------------------------------
+    with tabs[6]:
         st.markdown("#### 🔑 Premium & Local Voice Engine API Configuration")
         if save_env_fn is None:
             st.info("Configure these environment variables in `.env` or Settings.")

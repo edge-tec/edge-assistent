@@ -79,15 +79,21 @@ class SubtitleCue:
 # ---------------------------------------------------------------------------
 
 def normalize_bengali_subtitle(text: str) -> str:
-    """Normalize Bengali text to NFC, fix broken whitespace & collapse hallucinated repetitions."""
-    norm = unicodedata.normalize("NFC", (text or "").strip())
-    norm = norm.replace("\ufffd", "")
+    """Normalize Bengali text to NFC, scrub invalid placeholders (000000, NULL, undefined, NaN, HTML/template vars) & collapse hallucinated repetitions."""
+    from src.subtitles import sanitize_subtitle_text
+    norm = unicodedata.normalize("NFC", sanitize_subtitle_text(text))
     # Collapse consecutive identical words (common Whisper hallucination artifact)
     norm = re.sub(r"\b(\S+)(\s+\1){2,}\b", r"\1", norm)
     # Normalize punctuation spacing
     norm = re.sub(r"\s+([।,?!.:;])", r"\1", norm)
     norm = re.sub(r"\s{2,}", " ", norm)
     return norm.strip()
+
+
+def normalize_english_subtitle(text: str) -> str:
+    """Scrub invalid placeholders (000000, NULL, undefined, NaN, HTML/template vars) from English subtitles while keeping real spoken numbers."""
+    from src.subtitles import sanitize_subtitle_text
+    return sanitize_subtitle_text(text)
 
 
 def validate_bengali_unicode(text: str) -> list[str]:
@@ -490,7 +496,7 @@ class WhisperSubtitleEngine:
             st = float(seg.get("start") or 0.0)
             en = max(st + 0.1, float(seg.get("end") or st + 1.0))
             txt = str(seg.get("text") or "").strip()
-            txt = normalize_bengali_subtitle(txt) if language == "bn" else " ".join(txt.split())
+            txt = normalize_bengali_subtitle(txt) if language == "bn" else normalize_english_subtitle(txt)
             if not txt:
                 continue
             seg_words = [w for w in words if w.start >= st - 0.05 and w.end <= en + 0.05]
@@ -521,7 +527,7 @@ class WhisperSubtitleEngine:
     ) -> dict[str, Any]:
         """Deterministic word-level timing alignment from real audio duration and scene timeline."""
         total_dur = max(0.5, float(duration or _probe_duration(audio_path) or 1.0))
-        cleaned = normalize_bengali_subtitle(reference_script) if language == "bn" else " ".join((reference_script or "").split())
+        cleaned = normalize_bengali_subtitle(reference_script) if language == "bn" else normalize_english_subtitle(reference_script)
         if not cleaned:
             cleaned = "Narration audio segment."
 
@@ -693,10 +699,12 @@ class WhisperSubtitleEngine:
             critical.append("no_primary_subtitle_cues")
 
         # Timing checks: monotonicity, overlap, negative timestamps, exceeding audio bounds
+        from src.subtitles import detect_invalid_subtitle_artifacts
         overlap_count = 0
         out_of_bounds = 0
         long_lines = 0
         unicode_issues: list[str] = []
+        placeholder_issues: list[str] = []
         prev_end = 0.0
         for cue in primary_cues:
             if cue.start < -0.01 or cue.end <= cue.start:
@@ -707,11 +715,13 @@ class WhisperSubtitleEngine:
                 out_of_bounds += 1
             if len(cue.text) > 96:
                 long_lines += 1
+            placeholder_issues.extend(detect_invalid_subtitle_artifacts(cue.text))
             if cue.language == "bn":
                 unicode_issues.extend(validate_bengali_unicode(cue.text))
             prev_end = cue.end
 
         for cue in secondary_cues:
+            placeholder_issues.extend(detect_invalid_subtitle_artifacts(cue.text))
             if cue.language == "bn":
                 unicode_issues.extend(validate_bengali_unicode(cue.text))
 
@@ -723,6 +733,8 @@ class WhisperSubtitleEngine:
             warnings.append(f"long_caption_lines:{long_lines}")
         if unicode_issues:
             critical.extend(unicode_issues[:5])
+        if placeholder_issues:
+            critical.extend(sorted(set(placeholder_issues))[:5])
 
         coverage = round(min(1.0, (prev_end / max(0.1, audio_duration_sec))), 3) if audio_duration_sec > 0 else 1.0
         score = 100.0

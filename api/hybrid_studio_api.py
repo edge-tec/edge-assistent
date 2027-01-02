@@ -234,3 +234,147 @@ def api_list_hybrid_projects() -> dict[str, Any]:
             except (OSError, ValueError):
                 continue
     return {"projects": projects}
+
+
+# ---------------------------------------------------------------------------
+# Voice Character Studio, Custom Duration, Channel Niche Lock, Schedules & FB Manual Approval
+# ---------------------------------------------------------------------------
+
+class DefaultVoiceCharacterRequest(BaseModel):
+    scope_key: str = Field(default="global")
+    mode: str = Field(default="manual")
+    character_id: str = Field(default="professional_male")
+    provider: str = Field(default="")
+    voice_id: str = Field(default="")
+    locale: str = Field(default="bn-BD")
+    speed: float = Field(default=1.0)
+    stability: float = Field(default=0.6)
+    style: str = Field(default="documentary")
+
+
+class ChannelNicheLockRequest(BaseModel):
+    channel_id: str = Field(..., min_length=1)
+    channel_name: str = Field(..., min_length=1)
+    primary_niche: str = Field(..., min_length=2)
+    approved_sub_niches: list[str] = Field(default_factory=list)
+    target_audience: str = Field(default="")
+    target_country: str = Field(default="BD")
+    default_language: str = Field(default="bn-BD")
+    default_voice_character: str = Field(default="professional_male")
+    default_video_type: str = Field(default="long_form_youtube")
+    default_duration_sec: int = Field(default=300, ge=10, le=7200)
+    owner_authorized_niche_change: bool = Field(default=False)
+
+
+class ChannelScheduleRequest(BaseModel):
+    channel_id: str = Field(..., min_length=1)
+    label: str = Field(..., min_length=1)
+    publish_time_hhmm: str = Field(..., pattern=r"^\d{2}:\d{2}$")
+    recurrence: str = Field(default="daily")
+    timezone_name: str = Field(default="Asia/Dhaka")
+    duration_sec: int = Field(default=300, ge=10, le=7200)
+    video_type: str = Field(default="long_form_youtube")
+    language: str = Field(default="bn-BD")
+    voice_character: str = Field(default="professional_male")
+    auto_publish_youtube: bool = Field(default=True)
+
+
+@router.get("/studio/voice/characters")
+def api_list_voice_characters() -> dict[str, Any]:
+    from modules.video_production_core import VOICE_CHARACTER_CATALOG, ChannelNicheLockManager
+    mgr = ChannelNicheLockManager(live_settings())
+    return {
+        "characters": VOICE_CHARACTER_CATALOG,
+        "default_character": mgr.get_default_voice_character("global"),
+    }
+
+
+@router.post("/studio/voice/default_character")
+def api_save_default_voice_character(body: DefaultVoiceCharacterRequest) -> dict[str, Any]:
+    from modules.video_production_core import ChannelNicheLockManager
+    mgr = ChannelNicheLockManager(live_settings())
+    try:
+        saved = mgr.save_default_voice_character(**body.model_dump())
+        return {"ok": True, "default_character": saved}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/studio/duration/plan")
+def api_plan_video_duration(duration: str = "5m", locale: str = "bn-BD", video_type: str = "long_form_youtube") -> dict[str, Any]:
+    from modules.video_production_core import DURATION_PRESETS_SEC, plan_video_duration
+    try:
+        plan = plan_video_duration(duration, locale=locale, video_type=video_type)
+        return {"presets": DURATION_PRESETS_SEC, "plan": plan.to_dict()}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/studio/video/types")
+def api_video_production_types() -> dict[str, Any]:
+    from modules.video_production_core import VIDEO_PRODUCTION_TYPES
+    return {"video_types": VIDEO_PRODUCTION_TYPES}
+
+
+@router.get("/studio/channels/niche_lock")
+def api_list_channel_niche_locks() -> dict[str, Any]:
+    from modules.video_production_core import ChannelNicheLockManager
+    return {"channels": ChannelNicheLockManager(live_settings()).list_channels()}
+
+
+@router.post("/studio/channels/niche_lock")
+def api_save_channel_niche_lock(body: ChannelNicheLockRequest) -> dict[str, Any]:
+    from modules.video_production_core import ChannelNicheLockManager
+    try:
+        saved = ChannelNicheLockManager(live_settings()).save_channel_config(**body.model_dump())
+        return {"ok": True, "channel": saved}
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/studio/channels/schedules")
+def api_list_channel_schedules(channel_id: str = "") -> dict[str, Any]:
+    from modules.video_production_core import ChannelPublishingScheduler
+    sched = ChannelPublishingScheduler(live_settings())
+    items = sched.list_schedules(channel_id=channel_id)
+    for it in items:
+        it["next_window"] = sched.next_production_window(it)
+    return {"schedules": items}
+
+
+@router.post("/studio/channels/schedules")
+def api_create_channel_schedule(body: ChannelScheduleRequest) -> dict[str, Any]:
+    from modules.video_production_core import ChannelPublishingScheduler
+    try:
+        saved = ChannelPublishingScheduler(live_settings()).create_schedule(**body.model_dump())
+        return {"ok": True, "schedule": saved}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/studio/facebook/approvals")
+def api_list_fb_video_approvals(status: str = "") -> dict[str, Any]:
+    from modules.fb_approval_gateway import FacebookManualApprovalGateway
+    return {"approvals": FacebookManualApprovalGateway(live_settings()).list_queue(status=status)}
+
+
+@router.post("/studio/facebook/approvals/{approval_id}/approve")
+def api_approve_fb_video(approval_id: str) -> dict[str, Any]:
+    from modules.fb_approval_gateway import FacebookManualApprovalGateway
+    try:
+        rec = FacebookManualApprovalGateway(live_settings()).approve(approval_id, approved_by="owner")
+        return {"ok": True, "approval": rec}
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.post("/studio/facebook/approvals/{approval_id}/reject")
+def api_reject_fb_video(approval_id: str, reason: str = "Owner declined") -> dict[str, Any]:
+    from modules.fb_approval_gateway import FacebookManualApprovalGateway
+    try:
+        rec = FacebookManualApprovalGateway(live_settings()).reject(approval_id, reason=reason)
+        return {"ok": True, "approval": rec}
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc

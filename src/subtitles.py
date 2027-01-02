@@ -9,13 +9,55 @@ from pathlib import Path
 
 from src.models import SceneAsset
 
-# ASS colors are in &HAABBGGRR (BGR) hex format
+# ASS colors are in &HAABBGGRR (BGR) hex format.
+# Style lines take &HAABBGGRR (NO trailing &); inline override tags take {\c&HBBGGRR&}.
+ASS_STYLE_HIGHLIGHT_COLORS: dict[str, str] = {
+    "yellow": "&H0000FFFF",
+    "cyan": "&H00FFFF00",
+    "green": "&H0055FF55",
+    "white": "&H00FFFFFF",
+}
 ASS_HIGHLIGHT_COLORS: dict[str, str] = {
     "yellow": "&H0000FFFF&",
     "cyan": "&H00FFFF00&",
     "green": "&H0055FF55&",
     "white": "&H00FFFFFF&",
 }
+
+_INVALID_SUB_PLACEHOLDERS_RE = re.compile(
+    r"(?:(?<!\d)0{6,}(?!\d)|\b(?:NULL|undefined|NaN|None)\b|\{\{[^}]+\}\}|<[^>]+>|\ufffd|[\x00-\x08\x0b\x0c\x0e-\x1f])",
+    re.IGNORECASE,
+)
+
+
+def sanitize_subtitle_text(text: str) -> str:
+    """Remove invalid subtitle placeholders (000000, NULL, undefined, NaN, HTML/template tags, broken chars) while preserving real spoken numbers."""
+    raw = str(text or "")
+    # Preserve legitimate spoken numbers like 100000 or 2027; strip standalone 6+ zero placeholders (000000), NULL, undefined, NaN, {{var}}, HTML tags
+    cleaned = re.sub(r"(?<!\d)0{6,}(?!\d)", " ", raw)
+    cleaned = re.sub(r"\b(?:NULL|undefined|NaN)\b", " ", cleaned)
+    cleaned = re.sub(r"\{\{[^}]+\}\}", " ", cleaned)
+    cleaned = re.sub(r"</?[A-Za-z][^>]*>", " ", cleaned)
+    cleaned = cleaned.replace("\ufffd", "")
+    cleaned = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", cleaned)
+    return " ".join(cleaned.split()).strip()
+
+
+def detect_invalid_subtitle_artifacts(text: str) -> list[str]:
+    """Return list of invalid placeholder/corrupt subtitle artifacts found in text."""
+    found: list[str] = []
+    s = str(text or "")
+    if re.search(r"(?<!\d)0{6,}(?!\d)", s):
+        found.append("invalid_zero_placeholder:000000")
+    if re.search(r"\b(?:NULL|undefined|NaN)\b", s):
+        found.append("invalid_null_or_nan_placeholder")
+    if re.search(r"\{\{[^}]+\}\}", s):
+        found.append("unresolved_template_variable")
+    if re.search(r"</?[A-Za-z][^>]*>", s):
+        found.append("raw_html_tag_in_subtitle")
+    if "\ufffd" in s:
+        found.append("broken_unicode_replacement_char")
+    return found
 
 
 def _format_srt_timestamp(seconds: float) -> str:
@@ -37,8 +79,8 @@ def _format_ass_timestamp(seconds: float) -> str:
 
 
 def _split_caption_chunks(text: str, max_chars: int = 44) -> list[str]:
-    """Split narration into natural, readable subtitle chunks."""
-    cleaned = " ".join(text.strip().split())
+    """Split narration into natural, readable subtitle chunks after removing invalid placeholders."""
+    cleaned = sanitize_subtitle_text(text)
     if not cleaned:
         return []
 
@@ -65,7 +107,9 @@ def _split_caption_chunks(text: str, max_chars: int = 44) -> list[str]:
 
 
 def _escape_ass_text(text: str) -> str:
-    return text.replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}")
+    """Safely prepare text for ASS Dialogue without producing broken literal backslashes or brace overrides."""
+    cleaned = sanitize_subtitle_text(text)
+    return cleaned.replace("{", "(").replace("}", ")").replace("\\", " ")
 
 
 def speech_marks(asset):
@@ -163,6 +207,7 @@ def generate_viral_ass(
     alignment = 5 if position == "center" else 2
     margin_v = 0 if position == "center" else (240 if is_vertical else 90)
     accent_bgr = ASS_HIGHLIGHT_COLORS.get(highlight_color.lower(), ASS_HIGHLIGHT_COLORS["yellow"])
+    style_accent = ASS_STYLE_HIGHLIGHT_COLORS.get(highlight_color.lower(), ASS_STYLE_HIGHLIGHT_COLORS["yellow"])
     base_white = "&H00FFFFFF&"
 
     header = (
@@ -176,7 +221,7 @@ def generate_viral_ass(
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
         "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, "
         "Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
-        f"Style: Viral,{font_name},{font_size},{base_white},{accent_bgr},&H00000000&,&H96000000&,"
+        f"Style: Viral,{font_name},{font_size},&H00FFFFFF,{style_accent},&H00000000,&H96000000,"
         f"-1,0,0,0,100,100,0,0,1,5,3,{alignment},60,60,{margin_v},1\n\n"
         "[Events]\n"
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
@@ -187,7 +232,7 @@ def generate_viral_ass(
 
     for asset in scene_assets:
         scene_dur = asset.audio_duration
-        words = " ".join(asset.scene.narration.strip().split()).split()
+        words = sanitize_subtitle_text(asset.scene.narration).split()
         if not words:
             cursor += scene_dur
             continue

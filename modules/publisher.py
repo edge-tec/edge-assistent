@@ -262,18 +262,56 @@ class PlatformPublisher:
             logger.exception("YouTube upload failed: %s", exc)
             return None
 
-    def upload_facebook(self, script: GeneratedScript, video_path: Path) -> str | None:
+    def upload_facebook(
+        self,
+        script: GeneratedScript,
+        video_path: Path,
+        *,
+        fb_approval_id: str = "",
+        strict_approval: bool = False,
+    ) -> str | None:
         """
         Upload Short Form videos via the official 3-step Facebook Page Reels API,
         and Long Form videos via the standard Facebook Page Video endpoint.
+
+        MANDATORY BACKEND RESTRICTION:
+        Never uploads any video/Reel to Facebook without explicit owner approval
+        matching this exact video version (SHA-256) and target Facebook Page ID.
+        Without approval, queues the video in `fb_video_approvals` and blocks upload.
         """
         if not self._settings.fb_page_id or not self._settings.fb_page_access_token:
             logger.warning("Facebook upload skipped: FB_PAGE_ID or FB_PAGE_ACCESS_TOKEN not configured.")
             return None
 
+        from modules.fb_approval_gateway import FacebookApprovalRequiredError, FacebookManualApprovalGateway
+        gateway = FacebookManualApprovalGateway(self._settings)
+        page_id = self._settings.fb_page_id.strip()
         desc = script.description
         if script.hashtags:
             desc = f"{desc}\n\n{' '.join(script.hashtags)}"
+
+        try:
+            gateway.verify_explicit_approval(
+                approval_id=fb_approval_id,
+                video_path=video_path,
+                target_page_id=page_id,
+            )
+        except FacebookApprovalRequiredError as exc:
+            queued = gateway.queue_for_approval(
+                video_path=video_path,
+                title=script.title,
+                description=desc,
+                target_page_id=page_id,
+            )
+            logger.warning(
+                "Facebook video upload BLOCKED pending explicit owner approval (approval_id=%s, page=%s): %s",
+                queued.get("approval_id"),
+                page_id,
+                exc,
+            )
+            if strict_approval:
+                raise FacebookApprovalRequiredError(str(exc), approval_record=queued) from exc
+            return None
 
         if script.format == "short":
             try:
@@ -316,7 +354,8 @@ class PlatformPublisher:
                 finish.raise_for_status()
                 if not finish.json().get("success"):
                     return None
-                logger.info("Uploaded Facebook Reel successfully: video_id=%s", vid_id)
+                gateway.mark_published(fb_approval_id, vid_id)
+                logger.info("Uploaded approved Facebook Reel successfully: video_id=%s (approval=%s)", vid_id, fb_approval_id)
                 return vid_id
             except Exception as exc:
                 logger.warning("Facebook Reel delivery unconfirmed (%s). Check before resending.",type(exc).__name__)
@@ -337,7 +376,9 @@ class PlatformPublisher:
                 )
             resp.raise_for_status()
             fb_id = resp.json().get("id")
-            logger.info("Uploaded to Facebook Page successfully: video_id=%s", fb_id)
+            if fb_id:
+                gateway.mark_published(fb_approval_id, str(fb_id))
+            logger.info("Uploaded approved video to Facebook Page successfully: video_id=%s (approval=%s)", fb_id, fb_approval_id)
             return str(fb_id) if fb_id else None
         except Exception as exc:
             logger.exception("Facebook upload failed: %s", exc)

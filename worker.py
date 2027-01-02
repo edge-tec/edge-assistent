@@ -110,8 +110,9 @@ def watch_studio(ops):
 
 
 def watch_task_scheduler(ops):
-    """Run persistent CRON/recurring task scheduler independently of any frontend session."""
+    """Run persistent CRON/recurring task scheduler & daily channel publish schedules independently of any frontend session."""
     from modules.task_scheduler import PersistentTaskScheduler
+    from modules.video_production_core import ChannelPublishingScheduler
     while True:
         try:
             current = live_settings()
@@ -119,6 +120,9 @@ def watch_task_scheduler(ops):
                 dispatched = PersistentTaskScheduler(current).tick()
                 if dispatched:
                     logging.info("Persistent Task Scheduler dispatched %d scheduled tasks", len(dispatched))
+                ch_dispatched = ChannelPublishingScheduler(current).tick()
+                if ch_dispatched:
+                    logging.info("Channel Publishing Scheduler dispatched %d scheduled video tasks", len(ch_dispatched))
         except Exception as exc:
             logging.warning("Persistent Task Scheduler error (%s)", type(exc).__name__)
         time.sleep(15)
