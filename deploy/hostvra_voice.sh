@@ -2,10 +2,12 @@
 # Optional Ubuntu setup. Run from an installed Edge project as the service user.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-[[ "$(uname -s)" == Linux && "$(id -u)" != 0 ]] || { echo "Use the Linux app account, not root."; exit 1; }
+[[ "$(uname -s)" == Linux && ( "$(id -u)" != 0 || ( "${1:-}" == --container && -e /.dockerenv ) ) ]] || { echo "Use the Linux app account, not root."; exit 1; }
 command -v ffmpeg >/dev/null
-test -x .venv/bin/python
-test -f .env
+if [[ "${1:-}" != --container ]]; then
+  test -x .venv/bin/python
+  test -f .env
+fi
 umask 077
 root="$PWD/.voice-local"
 mkdir -p "$root"
@@ -26,6 +28,10 @@ if hashlib.sha256(Path(speaker).read_bytes()).hexdigest() != "f0921cab452fa278bc
     raise SystemExit("Speaker model mismatch")
 PY
 head -c 64000 /dev/zero | HF_HUB_OFFLINE=1 OMP_NUM_THREADS=2 "$py" -I scripts/local_speech.py "$root/small" >/dev/null
+if [[ "${1:-}" == --container ]]; then
+  echo "Voice models ready in the persistent runtime volume. Restart the app when idle."
+  exit 0
+fi
 .venv/bin/python - "$root" <<'PY'
 from pathlib import Path
 from dotenv import set_key

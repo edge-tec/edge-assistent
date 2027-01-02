@@ -195,11 +195,14 @@ async def _check_speaker(audio, pin, proof=None):
     data = await audio.read(MAX_BYTES+1)
     if not data or len(data)>MAX_BYTES:
         raise HTTPException(400,"খালি বা অতিরিক্ত বড় রেকর্ডিং।")
-    if access.task_session():
+    cfg = _live_settings()
+    if os.getenv("EDGE_CLOUD_RUNTIME") == "1" and not owner_voice.enabled(cfg):
+        raise HTTPException(403,"ড্যাশবোর্ডে কণ্ঠ নিবন্ধন করুন অথবা Voice settings থেকে অতিথির প্রশ্ন বেছে নিন।")
+    if access.task_session() and not owner_voice.guard_required(cfg):
         return data
     try:
         sample = await proof.read(MAX_BYTES+1) if proof else None
-        await run_in_threadpool(owner_voice.verify_turn, _live_settings(), data, pin, sample)
+        await run_in_threadpool(owner_voice.verify_turn, cfg, data, pin, sample)
     except owner_voice.Challenge as exc:
         raise HTTPException(428,{"challenge":str(exc)}) from None
     except owner_voice.OwnerRequired as exc:
@@ -212,6 +215,16 @@ async def _check_speaker(audio, pin, proof=None):
     return data
 
 
+async def _voice_input(blob, mime, recognition, clean):
+    from modules.voice_personal import prepare_turn
+    try:
+        return await run_in_threadpool(prepare_turn,blob,mime,recognition,clean)
+    except ValueError as exc:
+        raise HTTPException(422,str(exc)) from None
+    except RuntimeError:
+        raise HTTPException(503,"সার্ভারের বাংলা Whisper চালু নেই বা ব্যস্ত। অডিও অন্য সেবায় পাঠানো হয়নি।") from None
+
+
 @app.post("/voice/chat_audio_stream")
 async def voice_chat_audio_stream(
     audio: UploadFile = File(...),
@@ -220,10 +233,13 @@ async def voice_chat_audio_stream(
     rate: str = Form(default="+10%"),
     owner_pin: str = Form(default=""),
     proof: UploadFile | None = File(default=None),
+    recognition: str = Form(default="auto"),
+    clean_noise: bool = Form(default=False),
 ) -> StreamingResponse:
     """Real-time NDJSON audio-in -> sentence-by-sentence Bangla audio-out stream."""
     audio_bytes = await _check_speaker(audio, owner_pin, proof)
     mime_type = audio.content_type or "audio/webm"
+    voice_input = await _voice_input(audio_bytes,mime_type,recognition,clean_noise)
     history = list(_SESSION_HISTORY.get(session_id, []))
     agent = await run_in_threadpool(_get_agent)
 
@@ -234,8 +250,7 @@ async def voice_chat_audio_stream(
         sent_done = False
         try:
             for event in agent.stream_turn(
-                audio_bytes=audio_bytes,
-                mime_type=mime_type,
+                **voice_input,
                 history=history,
                 voice_override=voice,
                 rate=rate,
@@ -1133,7 +1148,7 @@ async def voice_chat_vision(
 
 @app.get("/voice/health")
 def voice_health() -> dict[str, Any]:
-    return {"status": "ok", "speaker_guard": 1, "smart_voice": 1}
+    return {"status": "ok", "speaker_guard": 1, "smart_voice": 1, "personal_voice": 2}
 
 
 @app.post("/voice/chat")
@@ -1144,18 +1159,20 @@ async def voice_chat(
     rate: str = Form(default="+8%"),
     owner_pin: str = Form(default=""),
     proof: UploadFile | None = File(default=None),
+    recognition: str = Form(default="auto"),
+    clean_noise: bool = Form(default=False),
 ) -> dict[str, Any]:
     """Transcribe audio, execute tools, synthesize studio Bangla reply, and return JSON + latency_ms."""
     audio_bytes = await _check_speaker(audio, owner_pin, proof)
     mime_type = audio.content_type or "audio/wav"
+    voice_input = await _voice_input(audio_bytes,mime_type,recognition,clean_noise)
     history = _SESSION_HISTORY.get(session_id, [])
 
     try:
         agent = _get_agent()
         result = await run_in_threadpool(
-            agent.process_audio,
-            audio_bytes=audio_bytes,
-            mime_type=mime_type,
+            agent.respond_to_text if "transcript" in voice_input else agent.process_audio,
+            **voice_input,
             history=history,
             voice_override=voice,
             rate=rate,

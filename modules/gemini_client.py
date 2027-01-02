@@ -158,6 +158,13 @@ class GeminiBrain:
                             break
                         if switch_on_quota and cause in ("http_402","http_403","http_401","connection","timeout"):
                             raise RuntimeError(f"Gemini unavailable ({cause})") from None
+                        # All models and keys share the same transport. A connection
+                        # outage is not a reason to exhaust the whole model pool.
+                        if cause == "connection":
+                            if attempt == 1 and max_retries > 1:
+                                time.sleep(1)
+                                continue
+                            raise RuntimeError("Gemini unavailable (connection)") from None
                         if cause in ("http_401", "http_403"):
                             if has_next_key:
                                 logger.info("Gemini key #%d rejected (%s); auto-rotating to key #%d", key_idx + 1, cause, key_idx + 2)

@@ -394,9 +394,8 @@ class ExecutiveAutomationEngine:
         msg["From"] = sender
         msg["To"] = recipient_email
         msg.set_content(body)
-        with smtplib.SMTP(host, port, timeout=15) as smtp:
-            smtp.starttls()
-            smtp.login(user, password)
+        from modules.integration_status import smtp_connection
+        with smtp_connection(host, port, user, password) as smtp:
             smtp.send_message(msg)
         return {"status": "sent", "to": recipient_email, "subject": subject}
 

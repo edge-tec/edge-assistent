@@ -89,3 +89,7 @@ html,body{scrollbar-width:thin;scrollbar-color:#aac0df transparent}
  .mobile-topbar .sb-brand{font-size:clamp(.82rem,4vw,1rem)}
  .mobile-topbar .sb-brand svg{flex-shrink:0}
 }
+
+.voice-extra #speechMode{max-width:100%;padding:5px;color:var(--text);background:var(--surface-2);border:1px solid var(--border);border-radius:7px;font:inherit}
+.voice-extra small{flex:1 1 100%;line-height:1.6;color:var(--text)}
+.voice-extra input[type=checkbox]{accent-color:#2563eb}

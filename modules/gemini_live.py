@@ -164,7 +164,7 @@ async def run_live_websocket(
 async def _run_authenticated_live(websocket, settings, voice):
     await websocket.accept(subprotocol="edge-live" if "edge-live" in websocket.scope.get("subprotocols", []) else None)
 
-    if not access.task_session() and owner_voice.enabled(settings):
+    if owner_voice.guard_required(settings):
         await websocket.send_json({"type":"speaker_guard"})
         await websocket.close(code=1000)
         return
@@ -233,15 +233,17 @@ async def _run_authenticated_live(websocket, settings, voice):
             exc = gemini_limits.note_limit(live_gemini_key,LIVE_MODEL,getattr(exc,"response",None),getattr(exc,"details",None) or str(exc),settings.db_path)
         logger.warning("Failed to create Gemini Live 1 interaction: %s", gemini_limits.category(exc))
         message = "Gemini Live সংযোগ তৈরি করা যায়নি।"
-        if isinstance(exc,(api_quota.BudgetExceeded,gemini_limits.RateLimited)):
-            from modules.ai_failover import configured_failover_providers
-            if configured_failover_providers(settings):
-                await websocket.send_json({
-                    "type": "switch_to_handsfree",
-                    "reason": "Gemini অনুরোধসীমা পূর্ণ — স্বয়ংক্রিয়ভাবে Groq / In-House AI Hands-Free ভয়েসে সুইচ হচ্ছে...",
-                })
-                await websocket.close(code=1000)
-                return
+        limited = isinstance(exc, (api_quota.BudgetExceeded, gemini_limits.RateLimited))
+        cause = gemini_limits.category(exc)
+        if has_failover and (limited or gemini_limits.transient(exc) or cause in
+                             ("http_401", "http_402", "http_403", "http_404")):
+            await websocket.send_json({
+                "type": "switch_to_handsfree",
+                "reason": f"Gemini Live ({cause}) পাওয়া যাচ্ছে না। বিকল্প AI দিয়ে Hands-Free মোড চালু হচ্ছে।",
+            })
+            await websocket.close(code=1000)
+            return
+        if limited:
             message = f"অনুরোধসীমা পূর্ণ। প্রায় {exc.seconds} সেকেন্ড পরে চেষ্টা করুন।"
         await websocket.send_json({"type":"error","message":message})
         await websocket.close(code=1011)
@@ -277,7 +279,7 @@ async def _run_authenticated_live(websocket, settings, voice):
                         msg_type = message.get("type")
                         if msg_type == "websocket.disconnect":
                             return
-                        if not access.task_session() and owner_voice.enabled(settings):
+                        if owner_voice.guard_required(settings):
                             await _safe_send_json({"type":"speaker_guard"})
                             await websocket.close(code=1000)
                             return

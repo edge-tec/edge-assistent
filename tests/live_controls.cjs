@@ -135,6 +135,21 @@ const run = vm.runInNewContext(js+'\n(async()=>{'+`
   release();
   await settle();
   assert.equal(started.join(","),"65,66");
+  liveMode=true;
+  singleTurn.checked=true;
+  resumeConversation(250);
+  assert.equal(liveMode,false);
+  singleTurn.checked=false;
+  speechMode.value="guest";
+  liveMode=true;
+  resumeConversation(250);
+  assert.equal(liveMode,false);
+  speechMode.value="local";
+  liveMode=true;
+  resumeConversation(250);
+  assert.equal(liveMode,true);
+  stopLiveMode();
+  console.log("Guest, single-turn and continuous checks passed.");
 })()`,browser);
 run.then(()=>{
   assert.equal(sends,0);

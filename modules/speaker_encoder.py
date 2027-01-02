@@ -20,6 +20,9 @@ class UnclearVoice(ValueError):
 @lru_cache(maxsize=1)
 def weights():
     custom = os.getenv("EDGE_SPEAKER_MODEL")
+    bundled = Path(__file__).resolve().parents[1]/".voice-local"/"ve.safetensors"
+    if not custom and bundled.is_file():
+        custom = str(bundled)
     hub = Path(os.getenv("HF_HUB_CACHE", Path.home()/".cache/huggingface/hub"))
     path = Path(custom) if custom else hub/"models--ResembleAI--chatterbox"/"blobs"/WEIGHTS_SHA
     if not path.is_file() or path.stat().st_size != 5695784:

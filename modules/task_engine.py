@@ -157,6 +157,8 @@ class SystemResourceMonitor:
             except Exception:
                 ram_pct = 0.0
 
+        from modules.cloud_runtime import memory_pressure
+        ram_pct = max(ram_pct, memory_pressure())
         gpu_available = bool(shutil.which("nvidia-smi"))
         return {
             "cpu_pct": cpu_pct,
@@ -1036,6 +1038,8 @@ class PersistentTaskEngine:
                 "INSERT INTO task_notifications (event_type, task_id, title, message) VALUES (?, ?, ?, ?)",
                 (event_type, task_id or "", title[:120], message[:500]),
             )
+            if task_id and conn.execute("SELECT 1 FROM autonomous_tasks WHERE task_id=? AND task_type='learning_digest'", (task_id,)).fetchone():
+                send_telegram = False
         if send_telegram and not self.settings.dry_run and self.settings.telegram_bot_token and self.settings.telegram_chat_id:
             try:
                 requests.post(

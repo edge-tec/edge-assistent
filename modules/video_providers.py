@@ -106,8 +106,9 @@ class VideoBrain:
             else:
                 if before_request:
                     before_request()
-                api_quota.status(cfg.db_path,reserve=True)
                 spec = alternatives[name]
+                if not spec.is_inhouse:
+                    api_quota.status(cfg.db_path,reserve=True)
                 try:
                     result = self._alternate(spec,prompt,schema,system_instruction,temperature)
                 except (requests.RequestException, ValueError, TypeError, KeyError, IndexError, AttributeError) as exc:

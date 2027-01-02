@@ -4,7 +4,7 @@ from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 from modules import access
 
-PUBLIC = {"/", "/health", "/voice/health", "/webhook", "/webhook/whatsapp", "/webhook/tolet24",
+PUBLIC = {"/", "/health", "/health/ready", "/voice/health", "/webhook", "/webhook/whatsapp", "/webhook/tolet24",
           "/manifest.webmanifest", "/sw.js", "/auth/login", "/auth/youtube/callback",
           "/pwa/icon-192.png", "/pwa/icon-512.png", "/pwa/apple-touch-icon.png",
           "/privacy", "/terms", "/data-deletion"}
@@ -54,6 +54,15 @@ class Credentials(BaseModel):
 
 
 def install(app: FastAPI):
+    @app.get("/health/ready")
+    def ready():
+        from fastapi.responses import JSONResponse
+        from modules.cloud_runtime import worker_health
+        from config.settings import Settings
+        ok = all(worker_health(Settings().db_path).values())
+        return JSONResponse({"ready":ok}, status_code=200 if ok else 503,
+                            headers={"Cache-Control":"no-store"})
+
     @app.get("/health/details")
     def details():
         from modules.operations import Ops

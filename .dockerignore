@@ -27,3 +27,8 @@ generated_images/
 **/*.sqlite*
 **/*.speaker*
 **/*.backups/
+
+storage/
+.streamlit/secrets.toml
+**/*.pem
+**/client_secret*.json

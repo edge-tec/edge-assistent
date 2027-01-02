@@ -164,8 +164,14 @@ class IntegrationHealthEngine:
         for name,(label,chain) in SERVICES.items():
             status = snapshot["states"][name]
             detail = DETAIL[status]
-            if name == "voice_tts":
-                detail = self._probe_tts_voice()["detail"]
+            if name == "voice_tts" and status == "connected":
+                detail = "বাংলা অডিও পাওয়া গেছে। ক্লোন করা কণ্ঠ আলাদাভাবে পরীক্ষা করুন।"
+            if name == "gemini_ai" and status == "access_denied":
+                detail += "। API key, project ও model access পরীক্ষা করুন।"
+            previous = snapshot.get("previous")
+            if previous and status == "unverified":
+                stamp_text = datetime.fromtimestamp(previous["checked_at"]).isoformat(timespec="seconds")
+                detail += f' · আগের ফল ({stamp_text}) {previous["states"][name]}'
             if name!="gemini_ai" and snapshot["retry_seconds"].get(name):
                 detail += f' · {snapshot["retry_seconds"][name]}s'
             if name == "gemini_ai" and snapshot["gemini_retry_seconds"]:
@@ -178,7 +184,7 @@ class IntegrationHealthEngine:
 
     def _summarize(self, rows: list[dict[str, Any]]) -> dict[str, Any]:
         connected = sum(1 for r in rows if r["status"] == "connected")
-        unverified = sum(1 for r in rows if r["status"] in ("unverified","network_error","dns_error","tls_error","proxy_error","invalid_response","timeout"))
+        unverified = sum(1 for r in rows if r["status"] in ("unverified","network_error","dns_error","tls_error","proxy_error","invalid_response","timeout","websocket_error"))
         rate_limited = sum(1 for r in rows if r["status"] in ("rate_limited", "quota_limited"))
         access_denied = sum(1 for r in rows if r["status"] in ("access_denied", "error"))
         missing = sum(1 for r in rows if r["status"] in ("missing", "disconnected"))
@@ -195,7 +201,7 @@ class IntegrationHealthEngine:
             "disconnected": missing + unverified,
             "total": len(rows),
             "avg_latency_ms": avg_ms,
-            "health_pct": round((connected / max(1, connected + rate_limited + access_denied)) * 100),
+            "health_pct": round((connected / max(1, len(rows) - missing)) * 100),
         }
 
     def get_quota_and_error_report(self) -> dict[str, Any]:
@@ -205,12 +211,17 @@ class IntegrationHealthEngine:
                 dict(r)
                 for r in conn.execute("SELECT * FROM api_retry_events ORDER BY id DESC LIMIT 40").fetchall()
             ]
+        recent_failures = []
         cutoff=time.time()-86400
         with self.connect() as conn:
             counts=dict(conn.execute("""SELECT event_type,count(*) FROM api_retry_events
                 WHERE created_at>=datetime(?,'unixepoch','localtime') GROUP BY event_type""",(cutoff,)))
             quota_hits=counts.get("quota_429",0)
             if conn.execute("SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('ops_call_outcome','ops_usage')").fetchone()[0]==2:
+                recent_failures = [dict(row) for row in conn.execute("""
+                    SELECT at,model,coalesce(reason,'unknown') AS reason FROM ops_usage
+                    LEFT JOIN ops_call_outcome ON ops_usage.id=usage_id
+                    WHERE failed=1 AND at>=? ORDER BY ops_usage.id DESC LIMIT 10""", (cutoff,))]
                 quota_hits += conn.execute("""SELECT count(*) FROM ops_call_outcome
                     JOIN ops_usage ON ops_usage.id=usage_id
                     WHERE reason='quota_429' AND at>=?""",(cutoff,)).fetchone()[0]
@@ -240,7 +251,7 @@ class IntegrationHealthEngine:
                 log_errors=["log_unavailable"]
         log_errors=log_errors[-15:]
         return {
-            "window_hours":24,"request_budget":budget,"model_routes":routes,
+            "recent_failures":recent_failures, "window_hours":24,"request_budget":budget,"model_routes":routes,
             "quota_429_count": quota_hits,
             "fallback_count": counts.get("fallback",0),
             "retry_count": counts.get("retry",0),

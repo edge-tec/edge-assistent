@@ -37,6 +37,7 @@ class IntegrationTests(unittest.TestCase):
         start(patch("modules.gemini_limits.Settings",return_value=self.cfg))
         start(patch.dict(limits._limits,clear=True))
         start(patch("modules.meter.Ops"))
+        start(patch("modules.integration_status._voice_check",return_value="network_error"))
         self.post = start(patch("modules.integration_status.requests.post"))
         self.get = start(patch("modules.integration_status.requests.get"))
 
@@ -62,6 +63,54 @@ class IntegrationTests(unittest.TestCase):
         self.assertFalse(integration_status(replace(self.cfg,gemini_api_key="changed"))["connected"])
         with patch("modules.integration_status.time.time",return_value=status["checked_at"]+61):
             self.assertFalse(integration_status(self.cfg)["connected"])
+
+    def test_stale_history_is_never_live(self):
+        with patch("modules.integration_status._probe", return_value="connected"):
+            original = integration_status(self.cfg, live=True)
+        with patch("modules.integration_status.time.time", return_value=original["checked_at"]+90):
+            result = integration_status(self.cfg)
+            self.assertFalse(result["connected"])
+            self.assertEqual(result["previous"]["states"]["voice_tts"], "connected")
+            self.assertIsNone(integration_status(replace(self.cfg, gemini_api_key="new"))["previous"])
+
+    def test_voice_requires_audio_bytes(self):
+        import asyncio
+        from modules.integration_status import _voice_sample
+        async def stream(data):
+            yield {"type":"audio","data":data}
+        with patch("edge_tts.Communicate") as voice:
+            voice.return_value.stream.side_effect = [stream(b""), stream(b"x"*500)]
+            self.assertEqual(asyncio.run(_voice_sample("bn")), "invalid_response")
+            self.assertEqual(asyncio.run(_voice_sample("bn")), "connected")
+
+    def test_smtp_auth_only(self):
+        with patch("modules.integration_status.smtplib.SMTP") as smtp:
+            client = smtp.return_value
+            self.assertEqual(_probe("smtp_email", ("mail.invalid","user","secret","587")), "connected")
+            client.starttls.assert_called_once()
+            client.login.assert_called_once_with("user","secret")
+            client.send_message.assert_not_called()
+
+    def test_model_must_generate_text(self):
+        self.post.return_value = reply(200, {"data":[{"id":"test"}]})
+        values = ("http://127.0.0.1:11434/v1", "test")
+        self.assertNotEqual(_probe("inhouse_ollama",values),"connected")
+        self.post.return_value = reply(200, {"choices":[{"message":{"content":"OK"}}]})
+        self.assertEqual(_probe("inhouse_ollama",values),"connected")
+        self.assertEqual(self.post.call_args.kwargs["json"]["model"],"test")
+
+    def test_connection_outage_does_not_exhaust_models(self):
+        from modules.gemini_client import GeminiBrain
+        from pydantic import BaseModel
+        with patch("modules.gemini_client.genai.Client") as factory, patch("modules.gemini_client.time.sleep"):
+            call = factory.return_value.models.generate_content
+            call.side_effect = ConnectionError("fake-secret")
+            class Answer(BaseModel):
+                answer: str
+            brain = GeminiBrain("fake","primary",db_path=self.cfg.db_path)
+            with self.assertRaisesRegex(RuntimeError,"connection"):
+                brain.generate_structured("test",Answer)
+            self.assertEqual(call.call_count,2)
 
     def test_failed_probes(self):
         self.post.return_value = reply(403,{"error":"secret"})

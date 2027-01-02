@@ -3,10 +3,20 @@ services:
     build: .
     container_name: edge-growth-engine
     restart: unless-stopped
+    init: true
+    stop_grace_period: 60s
+    healthcheck:
+      test: ["CMD", "python", "-m", "modules.cloud_runtime"]
+      interval: 30s
+      timeout: 15s
+      retries: 3
+      start_period: 90s
     env_file:
       - .env
     environment:
       - APP_MODE=all
+      - TZ=${TZ:-Asia/Dhaka}
+      - LOCAL_SKIP_AUTH=false
       - APP_HOST=0.0.0.0
       - DASHBOARD_PORT=8501
       - API_PORT=8008
@@ -17,9 +27,33 @@ services:
       - ./database:/app/database
       - ./output:/app/output
       - ./videos:/app/videos
+      - ./storage:/app/storage
+      - ./autopilot_data:/app/autopilot_data
+      - ./generated_images:/app/generated_images
+      - ./sajin_video_project:/app/sajin_video_project
       - ./voices:/app/voices
+      - voice_runtime:/app/.voice-local
       - ./assets:/app/assets
       - ./logs:/app/logs
       - ./credentials:/app/credentials
       - ./drafts:/app/drafts
       - ./.env:/app/.env
+
+  ollama:
+    profiles: ["local-ai"]
+    image: ollama/ollama:latest
+    restart: unless-stopped
+    volumes:
+      - ollama_models:/root/.ollama
+    environment:
+      OLLAMA_NUM_PARALLEL: "1"
+      OLLAMA_MAX_LOADED_MODELS: "1"
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+volumes:
+  ollama_models:
+  voice_runtime:

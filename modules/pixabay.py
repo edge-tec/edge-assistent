@@ -95,7 +95,7 @@ class Pixabay:
             return min(row["retry_seconds"] for row in rows)
         return 0
 
-    def search(self, query, per_page=12, timeout=12):
+    def search(self, query, per_page=12, timeout=12, *, refresh=False):
         self.cached = False
         if not self.keys:
             raise Unavailable("missing")
@@ -109,7 +109,7 @@ class Pixabay:
             with self.db() as db:
                 db.execute("BEGIN IMMEDIATE")
                 cached = db.execute("SELECT hits FROM searches WHERE id=? AND expires>?",(ident,now)).fetchone()
-                if cached:
+                if cached and not refresh:
                     self.cached = True
                     return json.loads(cached[0])
                 db.execute("DELETE FROM claims WHERE expires<=?",(now,))

@@ -36,13 +36,13 @@ def task_session():
 
 
 def desktop():
-    return os.getenv("EDGE_DESKTOP_PROCESS") == "1" and os.getenv("APP_HOST") == "127.0.0.1"
+    return os.getenv("EDGE_CLOUD_RUNTIME") != "1" and os.getenv("EDGE_DESKTOP_PROCESS") == "1" and os.getenv("APP_HOST") == "127.0.0.1"
 
 
 def local_skip_auth() -> bool:
     flag = os.getenv("LOCAL_SKIP_AUTH", "").strip().lower() in ("1", "true", "yes")
     host = os.getenv("APP_HOST", "127.0.0.1").strip().lower()
-    return flag and host in ("127.0.0.1", "localhost", "::1")
+    return os.getenv("EDGE_CLOUD_RUNTIME") != "1" and flag and host in ("127.0.0.1", "localhost", "::1")
 
 
 def local_request(client_host, headers) -> bool:

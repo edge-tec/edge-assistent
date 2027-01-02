@@ -4,6 +4,9 @@ After=network.target
 
 [Service]
 Type=simple
+UMask=0077
+Environment=EDGE_CLOUD_RUNTIME=1 TZ=Asia/Dhaka
+TimeoutStopSec=60
 User=ubuntu
 WorkingDirectory=/opt/ai-growth-engine
 EnvironmentFile=/opt/ai-growth-engine/.env

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import calendar
 import json
 import logging
 import sqlite3
@@ -26,7 +27,9 @@ def _cron_field_matches(expr: str, value: int) -> bool:
     for part in expr.split(","):
         part = part.strip()
         if part.startswith("*/"):
-            step = max(1, int(part[2:]))
+            step = int(part[2:])
+            if step < 1:
+                raise ValueError("CRON step must be positive")
             if value % step == 0:
                 return True
         elif "-" in part:
@@ -61,33 +64,56 @@ def cron_matches(cron_expr: str, dt: datetime) -> bool:
 
 def compute_next_run(schedule_type: str, spec: str, after_ts: float) -> float:
     """Compute the next UNIX timestamp for once/daily/weekly/monthly/interval/cron schedules."""
-    base_dt = datetime.fromtimestamp(after_ts)
-    st = (schedule_type or "daily").strip().lower()
-    if st == "once":
-        try:
-            return datetime.fromisoformat(spec.replace("Z", "+00:00")).timestamp()
-        except Exception:
-            return after_ts + 60.0
-    if st == "interval":
-        mins = max(1, int(float(spec or "60")))
-        return after_ts + mins * 60.0
-    if st == "daily":
-        hh, mm = (int(x) for x in (spec or "09:00").split(":")[:2])
-        cand = base_dt.replace(hour=hh, minute=mm, second=0, microsecond=0)
-        if cand <= base_dt:
-            cand += timedelta(days=1)
-        return cand.timestamp()
-    if st == "weekly":
-        return after_ts + 7 * 86400.0
-    if st == "monthly":
-        return after_ts + 30 * 86400.0
-    if st == "cron":
-        probe = (base_dt + timedelta(minutes=1)).replace(second=0, microsecond=0)
-        for _ in range(60 * 24 * 8):  # search up to 8 days ahead
-            if cron_matches(spec, probe):
-                return probe.timestamp()
-            probe += timedelta(minutes=1)
-    return after_ts + 3600.0
+    base = datetime.fromtimestamp(after_ts)
+    kind = schedule_type.strip().lower()
+    spec = spec.strip()
+    if kind == "once":
+        return datetime.fromisoformat(spec.replace("Z", "+00:00")).timestamp()
+    if kind == "interval":
+        minutes = int(spec)
+        if not 1 <= minutes <= 525600:
+            raise ValueError("Interval must be 1–525600 minutes")
+        return after_ts + minutes * 60
+    if kind in ("daily", "weekly", "monthly"):
+        parts = spec.split()
+        if not parts or len(parts) > (1 if kind == "daily" else 2):
+            raise ValueError("Use HH:MM, weekly 1–7 HH:MM or monthly 1–31 HH:MM")
+        clock = datetime.strptime(parts[-1], "%H:%M")
+        candidate = base.replace(hour=clock.hour, minute=clock.minute, second=0, microsecond=0)
+        if kind == "weekly":
+            day = int(parts[0]) if len(parts)==2 else base.isoweekday()
+            if not 1 <= day <= 7:
+                raise ValueError("Weekday must be 1–7 (Monday–Sunday)")
+            candidate += timedelta(days=(day-base.isoweekday())%7)
+            if candidate <= base:
+                candidate += timedelta(days=7)
+        elif kind == "monthly":
+            day = int(parts[0]) if len(parts)==2 else base.day
+            if not 1 <= day <= 31:
+                raise ValueError("Day must be 1–31")
+            candidate = candidate.replace(day=min(day, calendar.monthrange(base.year,base.month)[1]))
+            if candidate <= base:
+                candidate = candidate.replace(day=1) + timedelta(days=32)
+                candidate = candidate.replace(day=min(day, calendar.monthrange(candidate.year,candidate.month)[1]))
+        elif candidate <= base:
+            candidate += timedelta(days=1)
+        return candidate.timestamp()
+    if kind == "cron" and len(spec.split()) == 5:
+        minute, hour, *_ = spec.split()
+        hours = [h for h in range(24) if _cron_field_matches(hour,h)]
+        minutes = [m for m in range(60) if _cron_field_matches(minute,m)]
+        if not hours or not minutes:
+            raise ValueError("Invalid CRON time")
+        for offset in range(366*8):
+            day = (base + timedelta(days=offset)).replace(second=0,microsecond=0)
+            if not cron_matches(spec,day.replace(hour=hours[0],minute=minutes[0])):
+                continue
+            for h in hours:
+                for m in minutes:
+                    probe = day.replace(hour=h,minute=m)
+                    if probe > base:
+                        return probe.timestamp()
+    raise ValueError("Invalid schedule type or expression")
 
 
 class PersistentTaskScheduler:
@@ -164,7 +190,19 @@ class PersistentTaskScheduler:
         import uuid
         sid = f"SCH-{datetime.now().strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:5].upper()}"
         now = time.time()
-        due = float(next_run_at) if next_run_at is not None else compute_next_run(schedule_type, schedule_spec, now)
+        schedule_type = schedule_type.strip().lower()
+        schedule_spec = schedule_spec.strip()
+        if not name.strip() or not instructions.strip() or missed_policy not in ("run_once","skip"):
+            raise ValueError("Name, instructions and a valid missed policy are required")
+        if schedule_type in ("weekly","monthly") and len(schedule_spec.split())==1:
+            today = datetime.fromtimestamp(now)
+            day = today.isoweekday() if schedule_type=="weekly" else today.day
+            schedule_spec = f"{day} {schedule_spec}"
+        due = compute_next_run(schedule_type, schedule_spec, now)
+        if next_run_at is not None:
+            due = float(next_run_at)
+        if task_type.strip() == "facebook_automation":
+            config = dict(config or {}, dry_at_accept=bool(self.settings.dry_run), page_at_accept=self.settings.fb_page_id)
         with self.connect() as conn:
             conn.execute(
                 """
@@ -209,46 +247,42 @@ class PersistentTaskScheduler:
                 (now,),
             ).fetchall()
 
-        for row in due_rows:
-            sid = row["schedule_id"]
-            due_bucket = int(float(row["next_run_at"]) // 60)
-            occ_key = f"sched:{sid}:{due_bucket}"
-            is_missed = (now - float(row["next_run_at"])) > 120.0
-
-            if is_missed and row["missed_policy"] == "skip":
-                nxt = 0.0 if row["schedule_type"] == "once" else compute_next_run(row["schedule_type"], row["schedule_spec"], now)
-                with self.connect() as conn:
-                    conn.execute(
-                        "UPDATE task_schedules SET next_run_at = ?, enabled = CASE WHEN schedule_type='once' THEN 0 ELSE enabled END WHERE schedule_id = ?",
-                        (nxt, sid),
-                    )
-                continue
-
-            cfg = json.loads(row["config_json"] or "{}")
-            cfg["parent_schedule_id"] = sid
-            task = self.task_engine.create_task(
-                task_type=row["task_type"],
-                instructions=row["instructions"],
-                queue_name=row["queue_name"],
-                config=cfg,
-                priority=int(row["priority"]),
-                idempotency_key=occ_key,
-            )
-            nxt = 0.0 if row["schedule_type"] == "once" else compute_next_run(row["schedule_type"], row["schedule_spec"], now)
+        for candidate in due_rows:
+            sid = candidate["schedule_id"]
             with self.connect() as conn:
-                conn.execute(
-                    "INSERT OR IGNORE INTO schedule_runs (schedule_id, occurrence_key, task_id) VALUES (?, ?, ?)",
-                    (sid, occ_key, task["task_id"]),
-                )
-                conn.execute(
-                    """
-                    UPDATE task_schedules
-                    SET last_run_at = ?, next_run_at = ?, run_count = run_count + 1,
-                        enabled = CASE WHEN schedule_type='once' THEN 0 ELSE enabled END,
-                        updated_at = datetime('now', 'localtime')
-                    WHERE schedule_id = ?
-                    """,
-                    (now, nxt, sid),
-                )
-            dispatched.append({"schedule_id": sid, "task_id": task["task_id"], "deduplicated": task.get("deduplicated", False)})
+                # Claim, enqueue and advance as one transaction across worker processes.
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute("""SELECT * FROM task_schedules WHERE schedule_id=?
+                    AND enabled=1 AND next_run_at=? AND next_run_at<=?""",
+                    (sid, candidate["next_run_at"], now)).fetchone()
+                if not row or conn.execute("SELECT emergency_stop FROM emergency_control WHERE id=1").fetchone()[0]:
+                    continue
+                due = row["next_run_at"]
+                once = row["schedule_type"] == "once"
+                try:
+                    nxt = 0 if once else compute_next_run(row["schedule_type"],row["schedule_spec"],now)
+                    cfg = json.loads(row["config_json"])
+                    if not isinstance(cfg,dict) or not row["instructions"].strip():
+                        raise ValueError("Invalid task configuration")
+                except (ValueError, TypeError, OverflowError):
+                    logger.warning("Disabled invalid schedule %s", sid)
+                    conn.execute("UPDATE task_schedules SET enabled=0 WHERE schedule_id=?", (sid,))
+                    continue
+                conn.execute("""UPDATE task_schedules SET next_run_at=?, enabled=?,
+                    updated_at=datetime('now','localtime') WHERE schedule_id=?""",(nxt,int(not once),sid))
+                if now-due > 120 and row["missed_policy"] == "skip":
+                    continue
+                cfg["parent_schedule_id"] = sid
+                if row["task_type"] == "facebook_automation":
+                    cfg["dry_at_accept"] = cfg.get("dry_at_accept",True) or self.settings.dry_run
+                key = f"sched:{sid}:{int(due // 60)}"
+                task = self.task_engine._insert_task(conn,row["task_type"],row["instructions"],
+                    row["queue_name"],cfg,row["priority"],None,key)
+                recorded = conn.execute("""INSERT OR IGNORE INTO schedule_runs
+                    (schedule_id,occurrence_key,task_id) VALUES (?,?,?)""",(sid,key,task["task_id"]))
+                if recorded.rowcount:
+                    conn.execute("UPDATE task_schedules SET last_run_at=?, run_count=run_count+1 WHERE schedule_id=?",
+                                 (now,sid))
+                    dispatched.append({"schedule_id":sid,"task_id":task["task_id"],
+                                       "deduplicated":task["deduplicated"]})
         return dispatched

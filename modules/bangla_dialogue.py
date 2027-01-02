@@ -56,6 +56,12 @@ def local_reply(tools,text,history):
     ambiguous=re.fullmatch(r"(?:আর )?কাল(?:কের|কে)?(?:টা)?(?: (.*))?",phrase)
     if ambiguous and (match_request(ambiguous[1]) or (not ambiguous[1] and report_sections("আবার বলো",history))):
         return ["গতকালের কথা বলছেন, নাকি আগামীকালের?"]
+    if phrase in ("এই এজ","শোনো এজ","এজ শুনতে পাচ্ছ","আমার কথা শুনতে পাচ্ছ","আমার কথা শুনতে পাচ্ছো"):
+        return ["জি, শুনছি। বলুন।"]
+    if phrase in ("সুপ্রভাত","শুভ সকাল","শুভ সকাল এজ"):
+        return ["শুভ সকাল। আজ কোন কাজটা আগে করতে চান?"]
+    if phrase in ("আমি ভালো আছি","ভালো আছি") and history and "কেমন" in str(history[-1].get("assistant","")):
+        return ["শুনে ভালো লাগল। কী নিয়ে কথা বলব?"]
     if phrase in ("আসসালামু আলাইকুম","আসসালামু আলাইকুম এজ"):
         return ["ওয়ালাইকুম আসসালাম। বলুন, কী নিয়ে কথা বলব?"]
     if phrase in ("কেমন আছো","কেমন আছেন","কেমন আছ","কেমন আছেন আপনি"):

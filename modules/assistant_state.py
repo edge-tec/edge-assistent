@@ -17,6 +17,7 @@ class AssistantState(AssistantMemoryStore):
     def initialize(self):
         with self.connect() as db:
             db.executescript("""
+            CREATE TABLE IF NOT EXISTS speech_pronunciation(term TEXT PRIMARY KEY, spoken TEXT);
             CREATE TABLE IF NOT EXISTS vocabulary(term TEXT PRIMARY KEY, meaning TEXT);
             CREATE TABLE IF NOT EXISTS voice_context(
                 id INTEGER PRIMARY KEY,user TEXT,assistant TEXT,created REAL);
@@ -28,6 +29,30 @@ class AssistantState(AssistantMemoryStore):
             CREATE TABLE IF NOT EXISTS voice_approvals(
                 id TEXT PRIMARY KEY,kind TEXT,payload TEXT,expires REAL);
             """)
+
+    def pronunciations(self):
+        with self.connect() as db:
+            return dict(db.execute("SELECT term,spoken FROM speech_pronunciation ORDER BY term"))
+
+    def save_pronunciations(self, text):
+        entries = {}
+        for line in text.splitlines():
+            if not line.strip():
+                continue
+            term,_,spoken = line.partition("=")
+            term, spoken = term.strip(), spoken.strip()
+            if not (1 <= len(term) <= 60 and 1 <= len(spoken) <= 100) or len(entries)>=40:
+                raise ValueError("শব্দ = উচ্চারণ লিখুন। সর্বোচ্চ ৪০টি শব্দ।")
+            if any(t.casefold()==term.casefold() for t in entries) or any(c in spoken for c in "<>="):
+                raise ValueError("একই শব্দ দুবার বা বিশেষ ট্যাগ ব্যবহার করবেন না।")
+            entries[term] = spoken
+        with self.connect() as db:
+            db.execute("DELETE FROM speech_pronunciation")
+            db.executemany("INSERT INTO speech_pronunciation VALUES(?,?)", entries.items())
+
+    def spoken(self, text):
+        from modules.voice_personal import pronounce
+        return pronounce(text,self.pronunciations())
 
     def vocabulary(self):
         with self.connect() as db:

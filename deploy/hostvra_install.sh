@@ -7,9 +7,9 @@ APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$APP_DIR"
 
 echo "=== [1/5] Checking Python 3.11+ & FFmpeg ==="
-if ! command -v ffmpeg >/dev/null 2>&1; then
+if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
   if command -v apt-get >/dev/null 2>&1; then
-    sudo apt-get update -y && sudo apt-get install -y ffmpeg python3-venv python3-pip
+    sudo apt-get update -y && sudo apt-get install -y ffmpeg python3-venv python3-pip fonts-noto-core tzdata
   fi
 fi
 
@@ -22,7 +22,7 @@ echo "=== [2/5] Creating Virtual Environment (.venv) ==="
 .venv/bin/pip install -r requirements.txt
 
 echo "=== [3/5] Preparing Folders & .env ==="
-mkdir -p logs database output assets voices credentials drafts
+mkdir -p logs database output assets voices credentials drafts videos storage autopilot_data
 if [ ! -f .env ]; then
   cp .env.example .env
   echo "Created .env from .env.example"

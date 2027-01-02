@@ -16,6 +16,10 @@ _inference = Lock()
 
 def runtime():
     home = Path.home()
+    local = Path(__file__).resolve().parents[1]/".voice-local"
+    if not os.getenv("EDGE_STT_PYTHON") and not os.getenv("EDGE_STT_MODEL"):
+        if (local/"venv/bin/python").is_file() and (local/"small/model.safetensors").is_file():
+            return local/"venv/bin/python", local/"small"
     python = Path(os.getenv("EDGE_STT_PYTHON") or home/"Library/Application Support/FrameX AI/OpenSourceTTS/venv/bin/python")
     cache = home/".cache/huggingface/hub/models--openai--whisper-large-v3-turbo/snapshots"
     model = os.getenv("EDGE_STT_MODEL")
@@ -84,11 +88,14 @@ _worker=_SpeechWorker()
 atexit.register(_worker.stop)
 
 
-def transcribe(blob):
+def transcribe(blob, *, clean=True, max_seconds=10):
     python, model = runtime()
     x = decode(blob)
-    if not 6400 <= len(x) <= 160000 or np.sqrt(np.mean(x*x)) < .003:
-        raise UnclearVoice("শান্ত জায়গায় ১–১০ সেকেন্ড স্পষ্ট করে বলুন।")
+    if not 6400 <= len(x) <= 16000*max_seconds or np.sqrt(np.mean(x*x)) < .003:
+        raise UnclearVoice(f"শান্ত জায়গায় ১–{max_seconds} সেকেন্ড স্পষ্ট করে বলুন।")
+    if clean:
+        from modules.voice_personal import suppress_noise
+        x = suppress_noise(x)
     if not _inference.acquire(False):
         raise RuntimeError("অন্য রেকর্ডিং যাচাই হচ্ছে। একটু পরে চেষ্টা করুন।")
     try:

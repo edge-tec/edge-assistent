@@ -1,5 +1,10 @@
 """Explicit service checks. Persist only status, timestamp and a configuration fingerprint."""
+from contextlib import contextmanager
+import asyncio
+import smtplib
+import ssl
 import hashlib
+from modules.media_connection import failure
 import json
 import os
 import sqlite3
@@ -30,12 +35,12 @@ SERVICES = {
     "instagram": ("Instagram · account","Account identity only"),
     "whatsapp": ("WhatsApp · phone","Phone identity only"),
     "telegram": ("Telegram · chat","Chat lookup only"),
-    "smtp_email": ("SMTP · configuration only","No email sent"),
+    "smtp_email": ("SMTP · secure login","No email sent"),
     "unsplash": ("Unsplash · photo search","Wikimedia"),
     "wikimedia": ("Wikimedia · site info","Openverse"),
     "openverse": ("Openverse · image search","Wikimedia"),
     "freesound": ("Freesound · search","No download"),
-    "voice_tts": ("Bangla voice · manual preview","Cloned voice → Bangla Neural"),
+    "voice_tts": ("Bangla voice · Edge TTS","Bangla Neural sample"),
 }
 DETAIL = {
     "dns_error":"DNS থেকে সার্ভারের ঠিকানা পাওয়া যায়নি",
@@ -62,7 +67,7 @@ def credentials(cfg):
         "wikimedia": (cfg.enable_wikimedia_commons,),
         "openverse": (cfg.enable_openverse,),
         "freesound": (cfg.freesound_api_key,),
-        "voice_tts": (True,),
+        "voice_tts": (os.getenv("BANGLA_TTS_VOICE") or "bn-BD-NabanitaNeural",),
         "gemini_ai": (cfg.gemini_api_key, cfg.gemini_model),
         "grok_ai": (cfg.grok_api_key, cfg.grok_model),
         "groq_ai": (cfg.groq_api_key, cfg.groq_model),
@@ -77,8 +82,40 @@ def credentials(cfg):
         "instagram": (cfg.fb_page_access_token, cfg.ig_business_account_id),
         "whatsapp": (cfg.whatsapp_access_token or cfg.fb_page_access_token, cfg.whatsapp_phone_number_id),
         "telegram": (cfg.telegram_bot_token, cfg.telegram_chat_id),
-        "smtp_email": tuple(os.getenv("SMTP_"+k, "").strip() for k in ("HOST","USER","PASSWORD")),
+        "smtp_email": tuple(os.getenv("SMTP_"+k, "").strip() for k in ("HOST","USER","PASSWORD")) + (os.getenv("SMTP_PORT") or "587",),
     }
+
+
+async def _voice_sample(voice):
+    import edge_tts
+    stream = edge_tts.Communicate("বাংলা কণ্ঠ পরীক্ষা।", voice).stream()
+    try:
+        async for part in stream:
+            if part.get("type") == "audio" and len(part.get("data", b"")) > 128:
+                return "connected"
+        return "invalid_response"
+    finally:
+        await stream.aclose()
+
+
+def _voice_check(voice):
+    try:
+        return asyncio.run(asyncio.wait_for(_voice_sample(voice), timeout=10))
+    except Exception as exc:
+        reason = failure(exc)
+        return reason if reason in DETAIL else "network_error"
+
+
+@contextmanager
+def smtp_connection(host, port, user, password):
+    context = ssl.create_default_context()
+    client = (smtplib.SMTP_SSL(host, port, timeout=8, context=context)
+              if port == 465 else smtplib.SMTP(host, port, timeout=8))
+    with client:
+        if port != 465:
+            client.starttls(context=context)
+        client.login(user, password)
+        yield client
 
 
 def _identity(name,values):
@@ -91,6 +128,12 @@ def _probe(name, values, path=None):
     key, target = values[0], values[-1]
     options = {"timeout": (3, 6), "allow_redirects": False}
     try:
+        if name == "voice_tts":
+            return _voice_check(key)
+        if name == "smtp_email":
+            host, user, password, port = values
+            with smtp_connection(host, int(port), user, password):
+                return "connected"
         if name == "gemini_ai":
             gemini_limits.admit(key, target, path)
             model = quote(target.removeprefix("models/"), safe="")
@@ -127,10 +170,7 @@ def _probe(name, values, path=None):
         elif name == "pixabay":
             try:
                 pool = Pixabay(values,path)
-                pool.search("river",3,6)
-                if pool.cached and not any(row["state"]=="connected" and time.time()-row["checked_at"]<TTL
-                                           for row in pool.status()):
-                    return "unverified"
+                pool.search("river",3,6, refresh=True)
                 return "connected"
             except Unavailable as exc:
                 return exc.state
@@ -139,14 +179,17 @@ def _probe(name, values, path=None):
                                     headers={"Authorization":key}, **options)
         elif name == "telegram":
             response = requests.get(f"https://api.telegram.org/bot{key}/getChat", params={"chat_id":target}, **options)
-        elif name == "grok_ai":
-            response = requests.get("https://api.x.ai/v1/models", headers={"Authorization": "Bearer " + key}, **options)
-        elif name == "groq_ai":
-            response = requests.get("https://api.groq.com/openai/v1/models", headers={"Authorization": "Bearer " + key}, **options)
-        elif name == "openrouter_ai":
-            response = requests.get("https://openrouter.ai/api/v1/models", headers={"Authorization": "Bearer " + key}, **options)
-        elif name == "inhouse_ollama":
-            response = requests.get(f"{key.rstrip('/')}/models", **options)
+        elif name in ("grok_ai","groq_ai","openrouter_ai","inhouse_ollama"):
+            base = {"grok_ai":"https://api.x.ai/v1", "groq_ai":"https://api.groq.com/openai/v1",
+                    "openrouter_ai":"https://openrouter.ai/api/v1"}.get(name, key.rstrip("/"))
+            if name != "inhouse_ollama":
+                api_quota.status(path or gemini_limits.Settings().db_path, reserve=True)
+                options["headers"] = {"Authorization":"Bearer "+key}
+            else:
+                options["timeout"] = (3, 60)
+            response = requests.post(base+"/chat/completions", json={
+                "model":target, "messages":[{"role":"user","content":"Reply OK"}],
+                "max_tokens":64, "stream":False}, **options)
         elif name == "tolet24_api":
             response = requests.get(
                 f"{target.rstrip('/')}/api/v1/areas",
@@ -168,12 +211,13 @@ def _probe(name, values, path=None):
         if response.status_code in (401, 403):
             return "access_denied"
         if response.status_code != 200:
-            return "unverified"
+            return "invalid_response"
         data = response.json()
         if name in ("grok_ai", "groq_ai", "openrouter_ai", "inhouse_ollama"):
-            if isinstance(data, dict) and isinstance(data.get("data"), list):
+            content = data["choices"][0]["message"]["content"]
+            if isinstance(content, str) and content.strip():
                 return "connected"
-            return "unverified"
+            return "invalid_response"
         if name == "tolet24_api":
             if isinstance(data, list) or (isinstance(data, dict) and "error" not in data):
                 return "connected"
@@ -206,8 +250,11 @@ def _probe(name, values, path=None):
         return "timeout"
     except requests.exceptions.JSONDecodeError:
         return "invalid_response"
-    except requests.RequestException:
-        return "network_error"
+    except smtplib.SMTPAuthenticationError:
+        return "access_denied"
+    except (requests.RequestException, OSError) as exc:
+        reason = failure(exc)
+        return reason if reason in DETAIL else "network_error"
     except (TypeError, KeyError, ValueError, IndexError, AttributeError):
         return "unverified"
 
@@ -238,6 +285,7 @@ def integration_status(cfg, live=False):
     fingerprint = hashlib.sha256(json.dumps(values,sort_keys=True).encode()).hexdigest()
     states = {k: "unverified" if all(v) else "missing" for k,v in values.items()}
     checked = None
+    previous = None
     timings = {}
     resolved_names = {}
     def waits():
@@ -259,10 +307,13 @@ def integration_status(cfg, live=False):
                 if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='integration_checks'").fetchone():
                     row = db.execute("SELECT checked,states FROM integration_checks WHERE fingerprint=?",
                                      (fingerprint,)).fetchone()
-                    if row and 0 <= time.time()-row[0] < TTL:
+                    if row and 0 <= time.time()-row[0]:
                         try:
                             cached=json.loads(row[1])
-                            if isinstance(cached,dict) and all(cached.get(k) in DETAIL for k in values):
+                            valid = isinstance(cached, dict) and all(cached.get(k) in DETAIL for k in values)
+                            if valid and time.time() - row[0] >= TTL:
+                                previous = {"checked_at": row[0], "states": {k:cached[k] for k in values}}
+                            elif valid:
                                 states={k:cached[k] for k in values}
                                 checked=row[0]
                                 if isinstance(cached.get("_ms"),dict):
@@ -278,7 +329,7 @@ def integration_status(cfg, live=False):
                             pass
                 if live and (checked is None or ready):
                     names=[k for k,v in states.items() if v=="unverified" and k not in paused
-                           and k not in ("smtp_email","voice_tts") and (checked is None or k in ready)]
+                           and (checked is None or k in ready)]
                     def timed(k):
                         start = time.monotonic()
                         try:
@@ -316,7 +367,7 @@ def integration_status(cfg, live=False):
             "missing" if all(s=="missing" for s in results) else "unverified")
     details = {k:v=="connected" for k,v in states.items()}
     return {"mode":"dry_run" if cfg.dry_run else "live", "details":details, "states":states,
-            "names":resolved_names,
+            "names":resolved_names, "previous":previous if checked is None else None,
             "connected":[k for k,v in details.items() if v],
             "missing":[k for k,v in states.items() if v=="missing"],
             "checked_at":checked, "latency_ms":timings, "gemini_retry_seconds":wait,"retry_seconds":paused,"budget_retry_seconds":budget}

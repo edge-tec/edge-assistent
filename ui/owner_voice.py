@@ -1,5 +1,7 @@
 """Enrollment runs on the dashboard host without sending samples to a provider."""
 import os
+import secrets
+import time
 import sqlite3
 import requests
 import streamlit as st
@@ -85,14 +87,98 @@ def _owner_controls(cfg):
             st.text(answer)
 
 
+def _voice_diagnostics(cfg):
+    from modules.local_voice import runtime,transcribe,digits
+    from modules.voice_personal import cleaned_wav
+    from modules.speaker_encoder import embeddings
+    from modules.assistant_state import AssistantState
+
+    try:
+        runtime()
+        whisper = True
+    except RuntimeError:
+        whisper = False
+    try:
+        weights()
+        encoder = True
+    except (OSError, RuntimeError):
+        encoder = False
+    owner_ok = owner_voice.ready(cfg)
+    st.markdown("#### ব্যক্তিগত ভয়েস সহকারী")
+    a,b,c = st.columns(3)
+    a.metric("মালিকের প্রোফাইল","নিবন্ধিত" if owner_ok else "সেটআপ বাকি")
+    b.metric("কণ্ঠ মডেল","যাচাইকৃত" if encoder else "পাওয়া যায়নি")
+    c.metric("বাংলা Whisper","ফাইল আছে" if whisper else "সেটআপ বাকি")
+    with st.expander("বাংলা শ্রুতিলিখন, শব্দ পরিষ্কার ও বক্তা পরীক্ষা"):
+        st.caption("সার্ভারে এই পরীক্ষায় কোনো AI কমান্ড চলে না। ২–১৫ সেকেন্ড কথা বলুন। একজনের পরে আরেকজন বললে কণ্ঠ বদলের ইঙ্গিত পাওয়া যেতে পারে।")
+        sample = st.audio_input("বাংলা পরীক্ষার রেকর্ডিং",key="voice_lab")
+        if st.button("নমুনা পরীক্ষা করুন",disabled=not sample):
+            blob = sample.getvalue()
+            try:
+                cleaned = cleaned_wav(blob)
+                st.audio(cleaned,format="audio/wav")
+                if encoder:
+                    parts=embeddings(blob)
+                    if owner_voice.speaker_change(parts):
+                        st.warning("বক্তা বদলের সম্ভাবনা আছে। আলাদা করে বলুন।")
+                    else:
+                        st.caption(f"{len(parts)}টি অংশে স্পষ্ট বক্তা পরিবর্তন ধরা পড়েনি।")
+                    if owner_ok:
+                        st.table(owner_voice.speaker_segments(cfg,parts))
+                        st.caption("অংশগুলো পরস্পর ওভারল্যাপ করে। এই অনুমান কোনো কাজের অনুমতি দেয় না।")
+                if whisper:
+                    with st.spinner("সার্ভারে বাংলা লেখা হচ্ছে…"):
+                        st.text(transcribe(blob,max_seconds=20) or "কথা বোঝা যায়নি।")
+            except (ValueError,RuntimeError) as exc:
+                st.error(str(exc))
+    if owner_ok:
+        with st.expander("মালিকের কণ্ঠ ও লাইভ যাচাই পরীক্ষা"):
+            st.caption("৫টি অঙ্ক ৯০ সেকেন্ডের মধ্যে বাংলায় আলাদা করে পড়ুন। ফল শুধু এই পরীক্ষার জন্য। এটি রেকর্ডিং বা নকল কণ্ঠ শনাক্ত করার নিশ্চয়তা দেয় না।")
+            if st.button("নতুন অঙ্ক নিন",disabled=not whisper):
+                st.session_state.voice_challenge=(str(10000+secrets.randbelow(90000)), time.time()+90, secrets.token_hex(5))
+            challenge=st.session_state.get("voice_challenge")
+            if challenge:
+                code, expiry, nonce=challenge
+                st.code("  ".join(code),language=None)
+                proof=st.audio_input("অঙ্কগুলো পড়ুন",key="proof_"+nonce)
+                if st.button("লাইভ নমুনা যাচাই",disabled=not proof):
+                    del st.session_state["voice_challenge"]
+                    try:
+                        clip = proof.getvalue()
+                        if expiry<=time.time():
+                            st.warning("সময় শেষ। নতুন অঙ্ক নিন।")
+                        elif owner_voice.matches(cfg,clip) and digits(transcribe(clip))==code:
+                            st.success("কণ্ঠ ও অঙ্ক দুটোই মিলেছে।")
+                        else:
+                            st.error("কণ্ঠ বা অঙ্ক মেলেনি। নতুন করে চেষ্টা করুন।")
+                    except (ValueError,RuntimeError,owner_voice.OwnerRequired) as exc:
+                        st.error(str(exc))
+    with st.expander("নিজের উচ্চারণ শেখান"):
+        state = AssistantState(cfg.db_path)
+        st.caption("শুধু সহকারীর কথায় উচ্চারণ বদলাবে। স্ক্রিনে লেখা ও কমান্ড ঠিক থাকবে। মুছতে লাইনটি বাদ দিয়ে সেভ করুন।")
+        with st.form("speech_dictionary"):
+            rules = st.text_area("শব্দ = উচ্চারণ",value="\n".join(f"{k} = {v}" for k,v in state.pronunciations().items()),
+                                 placeholder="Edge = এজ\nToLet24 = টু লেট চব্বিশ",max_chars=6600)
+            if st.form_submit_button("উচ্চারণ সেভ করুন"):
+                try:
+                    state.save_pronunciations(rules)
+                    st.success("উচ্চারণ সংরক্ষিত হয়েছে।")
+                except ValueError as exc:
+                    st.error(str(exc))
+        preview=st.text_input("উচ্চারণের লেখা পরীক্ষা করুন",key="say_as_preview")
+        if preview:
+            st.text(state.spoken(preview))
+
+
 def render_owner(cfg):
+    _voice_diagnostics(cfg)
     render_personal(cfg)
     on = owner_voice.enabled(cfg)
     if not on:
         st.session_state.pop("report_shortcuts",None)
-    with st.expander("ঐচ্ছিক ভয়েস প্রোফাইল · " + ("চালু" if on else "সেটআপ করুন"), icon=":material/record_voice_over:"):
-        st.caption("প্রোফাইল পরিচালনা ও আলাদা অফলাইন ভয়েস পরীক্ষার জন্য এই সেটিংস। লগইন করা সেশনে ভয়েস কমান্ডের জন্য PIN লাগবে না।")
-        st.warning("লগইন করা অবস্থায় মাইক্রোফোনে অন্য কারও কথা থেকেও কাজ শুরু হতে পারে।")
+    with st.expander("মালিকের কণ্ঠ নিবন্ধন · " + ("চালু" if on else "সেটআপ করুন"), icon=":material/record_voice_over:"):
+        st.caption("ক্লাউডে ব্যক্তিগত ভয়েস কমান্ডের জন্য কণ্ঠের মিল এবং PIN বা পাঁচ অঙ্কের যাচাই প্রয়োজন।")
+        st.warning("অতিথিকে ড্যাশবোর্ডের লগইন দেবেন না। অতিথির প্রশ্নের জন্য Voice settings থেকে অতিথি নির্বাচন করুন।")
         try:
             if on:
                 _owner_controls(cfg)
@@ -136,15 +222,15 @@ def render_owner(cfg):
                 again = st.text_input("PIN আবার লিখুন",type="password",max_chars=12)
                 strict = st.checkbox("মিল পেলেও প্রতিবার PIN চাই", value=True)
                 st.caption("প্রতিবার PIN বন্ধ করলে মিল পাওয়া কণ্ঠে পাঁচটি এলোমেলো অঙ্ক পড়ে যাচাই করা যাবে।")
-                consent = st.checkbox("এটি আমার কণ্ঠ। এই কম্পিউটারে কণ্ঠের বৈশিষ্ট্য সংরক্ষণে সম্মতি দিচ্ছি।")
+                consent = st.checkbox("এটি আমার কণ্ঠ। অ্যাপের সার্ভারে কণ্ঠের বৈশিষ্ট্য সংরক্ষণে সম্মতি দিচ্ছি।")
                 if st.form_submit_button("কণ্ঠ সুরক্ষা চালু করুন",type="primary"):
                     if not consent or not first or not second or pin != again:
                         st.error("দুটি রেকর্ডিং, সম্মতি ও একই PIN প্রয়োজন।")
                         return
                     port = int(os.getenv("API_PORT","8008"))
                     info = requests.get(f"http://127.0.0.1:{port}/voice/health",timeout=3,allow_redirects=False)
-                    if info.status_code != 200 or info.json().get("smart_voice") != 1:
-                        st.error("আগে Restart.command দিয়ে নতুন Voice API চালু করুন।")
+                    if info.status_code != 200 or info.json().get("personal_voice") != 2:
+                        st.error("নতুন Voice API চালু করে আবার চেষ্টা করুন।")
                         return
                     with st.spinner("কণ্ঠের মিল যাচাই হচ্ছে…"):
                         owner_voice.enroll(cfg,[first.getvalue(),second.getvalue()],pin,strict)
@@ -154,7 +240,7 @@ def render_owner(cfg):
         except (owner_voice.OwnerRequired,ValueError,RuntimeError) as exc:
             st.error(str(exc))
         except requests.RequestException:
-            st.error("Voice API পাওয়া যায়নি। Restart.command দিয়ে অ্যাপ চালু করুন।")
+            st.error("Voice API পাওয়া যায়নি। হোস্টিংয়ে API সার্ভিস পরীক্ষা করুন।")
         except (sqlite3.Error,OSError):
             st.error("স্থানীয় কণ্ঠ প্রোফাইল পড়া বা সেভ করা যায়নি।")
 

@@ -21,7 +21,7 @@ def recognize(raw):
     audio = np.frombuffer(raw, dtype="<f4").copy()
     inputs = processor.feature_extractor(audio, sampling_rate=16000, return_tensors="pt", return_attention_mask=True)
     with torch.inference_mode():
-        ids = model.generate(**inputs, language="bn", task="transcribe", max_new_tokens=64, no_repeat_ngram_size=4)
+        ids = model.generate(**inputs, language="bn", task="transcribe", max_new_tokens=160, num_beams=3, do_sample=False)
     return processor.batch_decode(ids, skip_special_tokens=True)[0].strip()
 
 
@@ -32,7 +32,7 @@ if "--worker" in sys.argv[2:]:
         if not header:
             return False
         size=int.from_bytes(header,"big")
-        if len(header)!=4 or not 0 < size <= 640000 or size%4:
+        if len(header)!=4 or not 0 < size <= 1280000 or size%4:
             raise ValueError("Invalid frame")
         data=sys.stdin.buffer.read(size)
         if len(data)!=size:

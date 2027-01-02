@@ -14,6 +14,7 @@ from modules.provider_failover import ProviderFailoverManager
 from modules.storage_manager import PermanentStorageManager
 from modules.task_engine import PersistentTaskEngine
 from modules.task_scheduler import PersistentTaskScheduler
+from ui.automation_learning import panel, learning_option
 
 
 def _render_live_panel(settings: Settings) -> None:
@@ -128,6 +129,16 @@ def _render_live_panel(settings: Settings) -> None:
                     if t.get("last_error"):
                         st.warning(f"Error / Recovery: {t['last_error']}")
 
+                    if st_lbl == "Completed" and t["task_type"] in ("ai_generation", "learning_digest"):
+                        result = json.loads(t["assets_json"] or "{}")
+                        if t["task_type"] == "learning_digest":
+                            st.json(result)
+                        elif result.get("text"):
+                            st.text(result["text"])
+                            if result.get("learning"):
+                                st.caption("এই কাজে ব্যবহৃত শেখার তথ্য")
+                                st.json(result["learning"])
+
                     # Action Controls
                     b1, b2, b3, b4, b5, b6 = st.columns(6)
                     if b1.button("▶ Resume", key=f"t_res_{tid}", width="stretch"):
@@ -205,10 +216,21 @@ def _render_live_panel(settings: Settings) -> None:
             sc4, sc5 = st.columns([1, 2])
             s_task_type = sc4.selectbox("Task Type", ["video_production", "research", "ai_generation", "facebook_automation"])
             s_instr = sc5.text_input("Instructions / Topic", placeholder="Auto-research trending tech topic and produce video")
+            st.caption("স্থানীয় সময় · Daily 08:00 · Weekly 1 08:00 (সোমবার=1) · Monthly 31 08:00 · Interval মিনিট · Once YYYY-MM-DDTHH:MM")
+            learning = learning_option("schedule_learning")
+            policy = st.selectbox("দুই মিনিটের বেশি দেরি হলে",["run_once","skip"],
+                format_func=lambda p:"একবার চালান" if p=="run_once" else "বাদ দিন")
             if st.form_submit_button("📅 Save Persistent Schedule", type="primary", width="stretch"):
-                if s_name.strip() and s_instr.strip():
-                    sched.create_schedule(name=s_name, schedule_type=s_type, schedule_spec=s_spec, task_type=s_task_type, instructions=s_instr)
-                    st.success("Schedule persisted! Background worker will execute it automatically even when browser is closed.")
+                try:
+                    sched.create_schedule(name=s_name,schedule_type=s_type,schedule_spec=s_spec,
+                        task_type=s_task_type,instructions=s_instr,missed_policy=policy,
+                        queue_name={"video_production":"rendering","research":"research",
+                                    "ai_generation":"ai_generation"}.get(s_task_type,"general"),
+                        config={"learning_profile":learning if s_task_type=="ai_generation" else "",
+                                "publish_youtube":False})
+                except (ValueError,OverflowError):
+                    st.error("নাম, নির্দেশনা ও সময়ের ফরম্যাট যাচাই করুন।")
+                else:
                     st.rerun()
 
         scheds = sched.list_schedules()
@@ -359,6 +381,7 @@ def render_task_center(settings: Settings) -> None:
     """Render the unified real-time Task Manager, File Explorer, Project Editor, Scheduler & Backup Hub."""
     st.subheader(":material/hub: Central Persistent Task, Storage, Schedule & Recovery Hub")
 
+    panel(settings)
     with st.expander("➕ Assign New Persistent Parallel Task (Zero Blocking)", expanded=False):
         with st.form("submit_autonomous_task_form", clear_on_submit=True):
             fc1, fc2, fc3 = st.columns([1.4, 1.0, 0.8])
@@ -378,6 +401,7 @@ def render_task_center(settings: Settings) -> None:
             with fc3:
                 t_prio = st.number_input("Priority (1-100)", min_value=1, max_value=100, value=60)
             t_instr = st.text_input("Instructions / Topic", placeholder="e.g., Documentary on Bangladesh Smart Tech 2027")
+            profile = learning_option("task_learning")
             c_sub1, c_sub2 = st.columns(2)
             t_pub = c_sub1.checkbox("Auto-publish to YouTube after validation", value=False)
             t_subtasks = c_sub2.checkbox("Auto-create 23 structured YouTube subtasks", value=True)
@@ -390,7 +414,7 @@ def render_task_center(settings: Settings) -> None:
                         instructions=t_instr.strip(),
                         queue_name=qmap.get(t_type, "general"),
                         priority=int(t_prio),
-                        config={"channel_name": t_channel.strip() or "Main Channel", "topic": t_instr.strip(), "publish_youtube": t_pub},
+                        config={"learning_profile": profile if t_type=="ai_generation" else "", "channel_name": t_channel.strip() or "Main Channel", "topic": t_instr.strip(), "publish_youtube": t_pub},
                     )
                     if t_type == "video_production" and t_subtasks:
                         eng.create_subtasks(created["task_id"])

@@ -1408,6 +1408,16 @@ LIVE_VOICE_WIDGET_HTML = """
           <button id="voiceSettings" class="barge-toggle" aria-expanded="false" aria-controls="voiceExtra">☷ Voice settings</button>
         </div>
         <div id="voiceExtra" hidden class="voice-extra">
+          <label class="ctx-label">কণ্ঠ শনাক্তকরণ
+            <select id="speechMode" aria-label="কণ্ঠ শনাক্তকরণ">
+              <option value="auto">স্বাভাবিক</option>
+              <option value="local">বাংলা Whisper · সার্ভারে</option>
+              <option value="guest">অতিথির প্রশ্ন · একবার</option>
+            </select>
+          </label>
+          <label class="ctx-label"><input type="checkbox" id="cleanVoice"> অতিরিক্ত শব্দ কমান</label>
+          <label class="ctx-label"><input type="checkbox" id="singleTurn"> একবার বলে থামুন</label>
+          <small>Whisper-এ শুধু লেখা AI সেবায় যেতে পারে। অতিথির প্রশ্নে শুধু সময়, তারিখ ও সাহায্য।</small>
           <button id="bargeToggleBtn" class="barge-toggle off">⚡ Barge-In: OFF</button>
           <button id="execToggleBtn">Posts &amp; proposals</button>
           <button onclick="document.getElementById('memToggleBtn').click()">Memory</button>
@@ -1661,6 +1671,15 @@ const draftsFolderList = document.getElementById("draftsFolderList");
 const draftDetailBox = document.getElementById("draftDetailBox");
 
 let sessionId = "edge_live_" + Math.random().toString(36).slice(2, 9);
+const speechMode = document.getElementById("speechMode");
+const cleanVoice = document.getElementById("cleanVoice");
+const singleTurn = document.getElementById("singleTurn");
+function resumeConversation(delay) {
+  if (!liveMode) return;
+  if (singleTurn.checked || speechMode.value === "guest") return stopLiveMode();
+  const ticket = micEpoch;
+  setTimeout(()=>{if(ticket === micEpoch) beginListeningTurn();},delay);
+}
 let liveMode = false;
 let isBusy = false;
 let micStream = null, filteredMic = null, ambientRms = .004;
@@ -1778,6 +1797,7 @@ function discardRecorder() {
 
 function stopPlayback() {
   playbackEpoch++;
+  window.speechSynthesis?.cancel();
   audioQueue = [];
   isPlayingQueue = false;
   streamFinished = true;
@@ -2010,7 +2030,7 @@ async function drainAudioQueue() {
       interruptBtn.style.display = "none";
       if (streamFinished) {
         isBusy = false;
-        if (liveMode) setTimeout(beginListeningTurn, 250);
+        if (liveMode) resumeConversation(250);
         else setState("", "উত্তর শেষ — আবার কথা বলতে লাইভ বাটনে ক্লিক করো");
       }
     }
@@ -2095,18 +2115,26 @@ async function consumeNdjsonStream(response, botBubbleEl, epoch) {
       lastActivityMs = Date.now();
       if (!isPlayingQueue) interruptBtn.style.display = "none";
       // If server returned text without any audio chunks (e.g., TTS hiccup), speak via browser SpeechSynthesis so reply is NEVER silent!
+      let browserSpeaking = false;
       if (!playedAnyAudio && assembledText && !document.getElementById("textOnly").checked && "speechSynthesis" in window) {
         try {
           window.speechSynthesis.cancel();
           const utt = new SpeechSynthesisUtterance(assembledText.slice(0, 450));
           utt.lang = "bn-BD";
           utt.rate = 1.05;
+          utt.onend = utt.onerror = () => {
+            if (epoch !== playbackEpoch || !browserSpeaking) return;
+            browserSpeaking = false;
+            isBusy = false;
+            resumeConversation(250);
+          };
           window.speechSynthesis.speak(utt);
+          browserSpeaking = true;
         } catch (e) {}
       }
-      if (!isPlayingQueue && audioQueue.length === 0) {
+      if (!browserSpeaking && !isPlayingQueue && audioQueue.length === 0) {
         isBusy = false;
-        if (liveMode) setTimeout(beginListeningTurn, 250);
+        if (liveMode) resumeConversation(250);
         else setState("", "উত্তর শেষ — আবার কথা বলতে ক্লিক করো");
       }
     }
@@ -2171,6 +2199,7 @@ async function startLiveMode() {
     } else source.connect(analyser);
 
     liveMode = true;
+    speechMode.disabled = true;
     if (typeof acquireVoiceKeepAlive === "function") acquireVoiceKeepAlive("Hands-Free Bangla Voice");
     liveStartMs = Date.now();
     liveTimerEl.style.display = "inline-block";
@@ -2192,12 +2221,12 @@ async function startLiveMode() {
       if (audioCtx && audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
       if (_hfBgAudioEl && _hfBgAudioEl.paused) _hfBgAudioEl.play().catch(() => {});
       const idleMs = Date.now() - lastActivityMs;
-      if (isBusy && !isPlayingQueue && idleMs > 30000) {
-        // Self-heal: stream or network stalled >30s with zero activity
+      if (isBusy && !isPlayingQueue && idleMs > 150000) {
+        // Allow time for the owner challenge and CPU transcription.
         stopPlayback();
         isBusy = false;
         lastActivityMs = Date.now();
-        if (!micMuted) beginListeningTurn();
+        if (!micMuted) resumeConversation(0);
       } else if (!micMuted && !isBusy && !isPlayingQueue && (!mediaRecorder || mediaRecorder.state !== "recording")) {
         // Self-heal: mic stopped unexpectedly while idle in liveMode
         beginListeningTurn();
@@ -2215,6 +2244,7 @@ function stopLiveMode() {
   ++micEpoch;
   discardRecorder();
   liveMode = false;
+  speechMode.disabled = false;
   isBusy = false;
   clearInterval(vadTimer);
   clearInterval(bargeTimer);
@@ -2293,7 +2323,8 @@ function beginListeningTurn() {
 
     const now = Date.now();
     // Auto-send after 15s of continuous speech (prevents noisy-room infinite recording), or recycle silent buffer after 45s
-    if ((speechDetected && (now - speechStartMs) > 15000) || (now - turnStart) > 45000) {
+    const limit = speechMode.value === "guest" ? 9500 : 19000;
+    if ((speechDetected && (now - speechStartMs) > 15000) || (now - turnStart) > limit) {
       clearInterval(vadTimer);
       if (mediaRecorder && mediaRecorder.state === "recording") mediaRecorder.stop();
       return;
@@ -2351,7 +2382,20 @@ async function uploadAudioBlob(blob, mimeType) {
     fetchTimeout = setTimeout(() => {
       timedOut = true;
       try { activeAbort.abort(); } catch (e) {}
-    }, 30000);
+    }, 120000);
+    if (speechMode.value === "guest") {
+      const guest = new FormData();
+      guest.set("audio",blob,"guest."+ext);
+      const response = await edgeFetch(API_BASE+"/voice/guest",{method:"POST",body:guest,signal});
+      const data = await response.json();
+      clearTimeout(fetchTimeout);
+      if (epoch !== playbackEpoch) return;
+      botEl.textContent = response.ok ? "অতিথি · "+data.reply : (data.detail || "আবার চেষ্টা করুন।");
+      stopLiveMode();
+      return;
+    }
+    formData.set("recognition",speechMode.value || "auto");
+    formData.set("clean_noise",cleanVoice.checked ? "true" : "false");
     const sendClip = () => edgeFetch(API_BASE + "/voice/chat_audio_stream", {
       method: "POST", body: formData, signal
     });
@@ -2368,6 +2412,7 @@ async function uploadAudioBlob(blob, mimeType) {
       if (pin instanceof Blob) {
         setState("thinking","কণ্ঠ ও পাঁচটি অঙ্ক যাচাই করছি…");
         formData.set("proof",pin,"live.webm");
+        lastActivityMs = Date.now();
         try { resp = await sendClip(); } finally { formData.delete("proof"); }
         if (signal.aborted || epoch !== playbackEpoch) return;
         if (resp.ok) return await consumeNdjsonStream(resp,botEl,epoch);
@@ -2388,6 +2433,7 @@ async function uploadAudioBlob(blob, mimeType) {
         stopLiveMode();
         return;
       }
+      lastActivityMs = Date.now();
       formData.set("owner_pin",pin);
       try { resp = await sendClip(); } finally { formData.delete("owner_pin"); }
     }
@@ -2404,7 +2450,7 @@ async function uploadAudioBlob(blob, mimeType) {
       isBusy = false;
       streamFinished = true;
       botEl.textContent = "✦ Edge Assistant: উত্তর আসতে দেরি হয়েছিল—আবার বলুন, আমি শুনছি।";
-      if (liveMode) setTimeout(beginListeningTurn, 500);
+      if (liveMode) resumeConversation(500);
       else setState("", "আবার চেষ্টা করো");
       return;
     }
@@ -2412,7 +2458,7 @@ async function uploadAudioBlob(blob, mimeType) {
     isBusy = false;
     streamFinished = true;
     botEl.textContent = "✦ Edge Assistant: সমস্যা হয়েছে: " + err.message;
-    if (liveMode) setTimeout(beginListeningTurn, 1000);
+    if (liveMode) resumeConversation(1000);
     else setState("", "আবার চেষ্টা করো");
   }
 }
@@ -2491,6 +2537,7 @@ if (muteMicBtn) muteMicBtn.addEventListener("click", toggleMicMute);
 interruptBtn.addEventListener("click", interruptAndListen);
 bargeToggleBtn.addEventListener("click", () => {
   bargeInEnabled = !bargeInEnabled;
+  if (isPlayingQueue) startBargeInMonitor();
   bargeToggleBtn.textContent = bargeInEnabled ? "⚡ Barge-In: ON" : "⚡ Barge-In: OFF";
   bargeToggleBtn.classList.toggle("off", !bargeInEnabled);
 });
@@ -3401,6 +3448,11 @@ function stopGeminiLiveCall(reasonText, allowReconnect = false) {
 }
 
 async function startGeminiLiveCall() {
+  if (!liveOpening && !geminiLiveActive &&
+      (singleTurn.checked || cleanVoice.checked || ["local","guest"].includes(speechMode.value))) {
+    if (liveMode) return stopLiveMode();
+    return startLiveMode();
+  }
   if (geminiLiveActive || liveOpening) {
     stopGeminiLiveCall();
     return;
@@ -3679,7 +3731,7 @@ def render_voice_tab(
     with st.container(key="assistant_frame"):
         st.iframe(html_payload, height=850)
     st.link_button("Full-screen voice", f"{api_base}/live", icon=":material/open_in_new:")
-    st.caption("লগইন করা সেশনে কমান্ড ও টাস্কের জন্য আলাদা PIN লাগবে না।")
+    st.caption("ক্লাউডে ব্যক্তিগত ভয়েস কমান্ডের আগে নিচে মালিকের কণ্ঠ নিবন্ধন করুন। অতিথির জন্য Voice settings খুলুন।")
     from ui.owner_voice import render_owner
     render_owner(settings)
     with st.expander("সহকারীর সম্বোধন ও উত্তরের ধরন"):

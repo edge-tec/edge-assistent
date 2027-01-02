@@ -20,7 +20,7 @@ def _status_badge_html(status: str) -> str:
     st_key = (status or "").strip().lower()
     if st_key == "connected":
         return "<span style='display:inline-flex;align-items:center;gap:5px;padding:3px 10px;border-radius:999px;font-size:0.75rem;font-weight:700;background:#DCFCE7;color:#15803D;'>🟢 Connected</span>"
-    if st_key in ("unverified","timeout","network_error","dns_error","tls_error","proxy_error","invalid_response"):
+    if st_key in ("unverified","timeout","network_error","dns_error","tls_error","proxy_error","invalid_response","websocket_error"):
         return "<span style='display:inline-flex;align-items:center;gap:5px;padding:3px 10px;border-radius:999px;font-size:0.75rem;font-weight:700;background:#FEF9C3;color:#A16207;'>🟡 Unverified</span>"
     if st_key in ("rate_limited", "quota_limited"):
         return "<span style='display:inline-flex;align-items:center;gap:5px;padding:3px 10px;border-radius:999px;font-size:0.75rem;font-weight:700;background:#FFEDD5;color:#C2410C;'>🟠 Rate Limited</span>"
@@ -100,7 +100,7 @@ def render_integration_health_dashboard(
     with hdr1:
         st.subheader("🛡️ Integration Health Dashboard")
         st.caption(
-            "লাইভ পরীক্ষায় Gemini টেক্সট তৈরির কোটা ব্যবহার হতে পারে। লাইভ Connected/Disconnected ইন্ডিকেটর, কোটা ও এরর মনিটরিং, অটোমেটিক রিট্রাই/ফলব্যাক, YouTube OAuth উইজার্ড এবং বাংলা ভয়েস ক্লোন প্রিভিউ।"
+            "পরীক্ষায় সক্রিয় AI মডেলগুলোর কোটা বা খরচ লাগতে পারে। বাংলা অডিও ও SMTP লগইনও যাচাই হবে। লাইভ Connected/Disconnected ইন্ডিকেটর, কোটা ও এরর মনিটরিং, অটোমেটিক রিট্রাই/ফলব্যাক, YouTube OAuth উইজার্ড এবং বাংলা ভয়েস ক্লোন প্রিভিউ।"
         )
     summary = None
     with hdr2:
@@ -109,6 +109,24 @@ def render_integration_health_dashboard(
                 summary = engine.test_all_apis()
             st.success("✅ পরীক্ষা শেষ হয়েছে। প্রতিটি সেবার ফল নিচে দেখুন।")
 
+    from modules.cloud_runtime import worker_health, worker_slots, memory_limit, probe_interval
+    with st.expander("সার্ভার ও স্বয়ংক্রিয় API পরীক্ষা"):
+        health = worker_health(settings.db_path)
+        labels = {"worker":"ওয়ার্কার","scheduler":"শিডিউলার","database":"ডেটাবেস"}
+        for col,(key,label) in zip(st.columns(3),labels.items()):
+            col.metric(label,"সক্রিয়" if health[key] else "যাচাই প্রয়োজন")
+        ram = memory_limit()
+        if ram:
+            st.caption(f"সার্ভারের RAM সীমা {ram/1024**3:.1f} GiB · প্রস্তাবিত ওয়ার্কার সংখ্যা {sum(worker_slots().values())}")
+        st.caption("প্রতিবার পরীক্ষায় সক্রিয় AI মডেলের কোটা বা খরচ লাগতে পারে। ০ দিলে স্বয়ংক্রিয় পরীক্ষা বন্ধ থাকে।")
+        with st.form("cloud_integrations_timer"):
+            interval = st.number_input("পরীক্ষার বিরতি (মিনিট)",0,1440,probe_interval(),step=15)
+            if st.form_submit_button("পরীক্ষার সময় সংরক্ষণ"):
+                if 0 < interval < 15:
+                    st.error("ন্যূনতম বিরতি ১৫ মিনিট।")
+                else:
+                    save_env_fn({"EDGE_PROBE_INTERVAL_MINUTES":str(interval)})
+                    st.success("সেটিং সংরক্ষিত। চালু ওয়ার্কার এক মিনিটের মধ্যে সেটিং পড়বে।")
     _media_checks(settings)
     summary = summary or engine.get_saved_snapshots()
     telemetry = engine.get_quota_and_error_report()
@@ -175,6 +193,11 @@ def render_integration_health_dashboard(
     # ------------------------------------------------------------------
     with sub_quota:
         st.markdown("#### গত ২৪ ঘণ্টার API কার্যক্রম")
+        if telemetry.get("recent_failures"):
+            st.caption("সাম্প্রতিক ব্যর্থ অনুরোধ")
+            st.table([{"সময়": datetime.fromtimestamp(item["at"]).isoformat(timespec="seconds"),
+                       "মডেল": item["model"], "কারণ": item["reason"]}
+                      for item in telemetry["recent_failures"]])
         q1, q2, q3 = st.columns(3)
         q1.metric("429 Quota Events", telemetry["quota_429_count"])
         q2.metric("Auto-Fallbacks Triggered", telemetry["fallback_count"])

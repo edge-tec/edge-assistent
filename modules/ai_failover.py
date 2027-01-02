@@ -294,6 +294,11 @@ class MultiProviderFailoverEngine:
         messages.append({"role": "user", "content": user_text})
 
         timeout = (5, 90) if spec.is_inhouse else (4, 14)
+        def chat_request(payload):
+            if not spec.is_inhouse:
+                api_quota.status(self.settings.db_path,reserve=True)
+            return _HTTP_SESSION.post(url, headers=headers, json=payload, timeout=timeout, allow_redirects=False)
+
         cache_k = f"{spec.base_url}|{spec.model}"
         active_model = _RESOLVED_MODELS.get(cache_k, spec.model)
 
@@ -320,7 +325,7 @@ class MultiProviderFailoverEngine:
                 body["tools"] = active_tools
                 body["tool_choice"] = "auto"
 
-            resp = _HTTP_SESSION.post(url, headers=headers, json=body, timeout=timeout)
+            resp = chat_request(body)
             # If model ID returned 404 (deprecated/unavailable on account), auto-discover once and cache!
             if resp.status_code == 404 and hop == 0:
                 try:
@@ -336,19 +341,19 @@ class MultiProviderFailoverEngine:
                             active_model = preferred
                             _RESOLVED_MODELS[cache_k] = preferred
                             body["model"] = active_model
-                            resp = _HTTP_SESSION.post(url, headers=headers, json=body, timeout=timeout)
+                            resp = chat_request(body)
                 except Exception:
                     pass
             # If Groq hits 429 on 70b model, immediately retry on Groq's fast 8b bucket before giving up!
             if resp.status_code == 429 and spec.id == "groq" and "8b" not in active_model.lower():
                 active_model = "llama-3.1-8b-instant"
                 body["model"] = active_model
-                resp = _HTTP_SESSION.post(url, headers=headers, json=body, timeout=timeout)
+                resp = chat_request(body)
             # If a model rejects tool calling or payload size (400/413), retry cleanly without tools
             if resp.status_code in (400, 413) and "tools" in body:
                 body.pop("tools", None)
                 body.pop("tool_choice", None)
-                resp = _HTTP_SESSION.post(url, headers=headers, json=body, timeout=timeout)
+                resp = chat_request(body)
             resp.raise_for_status()
             data = resp.json()
             choice = (data.get("choices") or [{}])[0]

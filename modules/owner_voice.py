@@ -2,6 +2,7 @@
 from contextlib import closing, contextmanager
 import hashlib
 import hmac
+import os
 import re
 import secrets
 import sqlite3
@@ -195,11 +196,29 @@ def authorize(cfg, blob, pin=""):
 
 def speaker_change(parts):
     """Flag a sustained switch between two internally consistent adjacent groups."""
-    for i in range(2,len(parts)-1):
-        a,b = parts[i-2:i],parts[i:i+2]
-        if a[0]@a[1] > .74 and b[0]@b[1] > .74 and np.max(a@b.T) < .68:
-            return True
+    # Windows overlap by ~50%. Skip up to two blended transition windows.
+    for gap in (0,1,2):
+        for i in range(2,len(parts)-1-gap):
+            a,b = parts[i-2:i],parts[i+gap:i+gap+2]
+            if a[0]@a[1] > .74 and b[0]@b[1] > .74 and np.max(a@b.T) < .68:
+                return True
     return False
+
+
+def speaker_segments(cfg, parts):
+    """Diagnostic groups only, never used to grant access or identify a guest."""
+    if not ready(cfg):
+        return []
+    with closing(sqlite3.connect(_path(cfg))) as db:
+        raw,floor = db.execute("SELECT center,floor FROM owner WHERE id=1").fetchone()
+    result = []
+    for i,score in enumerate(parts @ np.frombuffer(raw,"<f4"),1):
+        label = "মালিকের সঙ্গে মিল" if score>=max(.90,floor) else "অপরিচিত" if score<.75 else "অনিশ্চিত"
+        if result and result[-1]["কণ্ঠ"] == label:
+            result[-1]["শেষ অংশ"] = i
+        else:
+            result.append({"প্রথম অংশ":i,"শেষ অংশ":i,"কণ্ঠ":label})
+    return result
 
 
 def learn(cfg, blob, pin):
@@ -225,12 +244,22 @@ class Challenge(OwnerRequired):
     pass
 
 
+def guard_required(cfg):
+    return enabled(cfg) or os.getenv("EDGE_CLOUD_RUNTIME") == "1"
+
+
 def verify_turn(cfg, blob, pin="", proof=None):
     """Require a fresh spoken response for every PIN-free owner turn."""
+    cloud = os.getenv("EDGE_CLOUD_RUNTIME") == "1"
     if not enabled(cfg):
+        if cloud:
+            raise OwnerRequired("প্রথমে ড্যাশবোর্ডে মালিকের কণ্ঠ নিবন্ধন করুন।")
         return
     if pin:
-        return confirm(cfg,pin)
+        confirm(cfg,pin)
+        if cloud and not matches(cfg,blob):
+            raise OwnerRequired("মালিকের কণ্ঠ মেলেনি।")
+        return
     from modules.local_voice import transcribe, digits
     from modules.speaker_encoder import decode
     with closing(sqlite3.connect(_path(cfg))) as db:
@@ -253,7 +282,7 @@ def verify_turn(cfg, blob, pin="", proof=None):
             db.execute("UPDATE checks SET code='',expires=? WHERE key=?",(time.time()+86400,key))
     if not proof:
         raise Challenge(code)
-    if row and matches(cfg,proof) and digits(transcribe(proof)) == row[0]:
+    if row and proof != blob and matches(cfg,proof) and digits(transcribe(proof)) == row[0]:
         with closing(sqlite3.connect(_path(cfg))) as db:
             if db.execute("SELECT salt,center,strict FROM owner WHERE id=1").fetchone()==policy:
                 return

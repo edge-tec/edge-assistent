@@ -459,7 +459,7 @@ class BanglaVoiceAgent:
         if generate_audio and clean_reply:
             out_stem = self.cache_dir / f"reply_{uuid.uuid4().hex[:10]}"
             try:
-                audio_path = self.tts.synthesize(clean_reply, out_stem, voice_override=voice_override, rate=rate)
+                audio_path = self.tts.synthesize(self.tools.state.spoken(clean_reply), out_stem, voice_override=voice_override, rate=rate)
                 audio_mime = "audio/wav" if audio_path.suffix.lower() == ".wav" else "audio/mpeg"
             except Exception as exc:
                 logger.warning("Bangla TTS synthesis failed: %s", exc)
@@ -574,7 +574,7 @@ class BanglaVoiceAgent:
         if generate_audio and clean_reply:
             out_stem = self.cache_dir / f"reply_{uuid.uuid4().hex[:10]}"
             try:
-                audio_path = self.tts.synthesize(clean_reply, out_stem, voice_override=voice_override, rate=rate)
+                audio_path = self.tts.synthesize(self.tools.state.spoken(clean_reply), out_stem, voice_override=voice_override, rate=rate)
                 audio_mime = "audio/wav" if audio_path.suffix.lower() == ".wav" else "audio/mpeg"
             except Exception as exc:
                 logger.warning("Bangla TTS synthesis failed: %s", exc)
@@ -924,10 +924,11 @@ class BanglaVoiceAgent:
         tts: BanglaTTSProvider | None = None,
     ) -> dict[str, Any]:
         engine = tts or self.tts
+        spoken = self.tools.state.spoken(sentence)
         audio_b64 = ""
         tmp_stem = self.cache_dir / f"stream_{uuid.uuid4().hex[:10]}"
         try:
-            out_path = engine.synthesize(sentence, tmp_stem, voice_override=voice_override, rate=rate)
+            out_path = engine.synthesize(spoken, tmp_stem, voice_override=voice_override, rate=rate)
             audio_b64 = base64.b64encode(out_path.read_bytes()).decode("utf-8")
             out_path.unlink(missing_ok=True)
         except Exception as exc:
@@ -935,7 +936,7 @@ class BanglaVoiceAgent:
             try:
                 fb_voice = "bn-BD-PradeepNeural" if "Nabanita" in (voice_override or "") else "bn-BD-NabanitaNeural"
                 fb_stem = self.cache_dir / f"stream_fb_{uuid.uuid4().hex[:10]}"
-                out_path = EdgeBanglaTTS(voice=fb_voice, rate=rate).synthesize(sentence, fb_stem, voice_override=fb_voice, rate=rate)
+                out_path = EdgeBanglaTTS(voice=fb_voice, rate=rate).synthesize(spoken, fb_stem, voice_override=fb_voice, rate=rate)
                 audio_b64 = base64.b64encode(out_path.read_bytes()).decode("utf-8")
                 out_path.unlink(missing_ok=True)
             except Exception as exc2:
@@ -1016,7 +1017,7 @@ class BanglaVoiceAgent:
                 voice=voice_override if voice_override.startswith(("bn-", "en-")) else "bn-BD-NabanitaNeural",
                 rate=rate,
             )
-            audio_path = fast_tts.synthesize(clean_reply, out_stem, voice_override=voice_override, rate=rate)
+            audio_path = fast_tts.synthesize(self.tools.state.spoken(clean_reply), out_stem, voice_override=voice_override, rate=rate)
         except Exception as exc:
             logger.warning("Vision TTS failed: %s", exc)
 
@@ -1093,7 +1094,7 @@ class BanglaVoiceAgent:
                 voice=voice_override if voice_override.startswith(("bn-", "en-")) else "bn-BD-NabanitaNeural",
                 rate=rate,
             )
-            audio_path = fast_tts.synthesize(clean_reply, out_stem, voice_override=voice_override, rate=rate)
+            audio_path = fast_tts.synthesize(self.tools.state.spoken(clean_reply), out_stem, voice_override=voice_override, rate=rate)
         except Exception as exc:
             logger.warning("Briefing TTS failed: %s", exc)
 
@@ -1126,7 +1127,7 @@ class BanglaVoiceAgent:
                 voice=voice_override if voice_override.startswith(("bn-", "en-")) else "bn-BD-NabanitaNeural",
                 rate=rate,
             )
-            out_path = fast_tts.synthesize(alert_text, out_stem, voice_override=voice_override, rate=rate)
+            out_path = fast_tts.synthesize(self.tools.state.spoken(alert_text), out_stem, voice_override=voice_override, rate=rate)
             audio_b64 = base64.b64encode(out_path.read_bytes()).decode("utf-8")
             out_path.unlink(missing_ok=True)
         except Exception as exc:

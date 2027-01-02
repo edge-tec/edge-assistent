@@ -6,7 +6,7 @@ import json
 import logging
 import random
 import re
-from modules import api_quota
+from modules import api_quota, gemini_limits
 import sqlite3
 import threading
 import time
@@ -58,6 +58,10 @@ class ManagedProvider:
 
 def classify_http_or_exception(exc: Exception | None = None, status_code: int = 0, body: str = "") -> str:
     """Classify provider failures into actionable categories for circuit-breaking and failover."""
+    if isinstance(exc, ProviderFailureError):
+        return exc.category
+    code = status_code or getattr(exc,"status_code",None) or getattr(exc,"code",None) or getattr(getattr(exc,"response",None),"status_code",None)
+    status_code = int(code) if str(code).isdigit() else 0
     low = f"{body} {exc or ''}".lower()
     if status_code == 402 or any(k in low for k in ("insufficient_quota", "insufficient credit", "out of credits", "payment required", "billing", "credit balance")):
         return "credits_exhausted"
@@ -360,6 +364,9 @@ class ProviderFailoverManager:
             from google import genai
             from google.genai import types
             keys = self.settings.all_gemini_keys() or [spec.api_key]
+            keys = [key for key in keys if not gemini_limits.remaining(key,spec.model,self.db_path)]
+            if not keys:
+                raise ProviderFailureError(spec.id,"rate_limit","All keys cooling down")
             last_exc: Exception | None = None
             for index,k in enumerate(keys):
                 if index:
@@ -378,6 +385,9 @@ class ProviderFailoverManager:
                 except Exception as exc:
                     last_exc = exc
                     cat = classify_http_or_exception(exc)
+                    if cat == "rate_limit":
+                        gemini_limits.note_limit(k, spec.model, getattr(exc,"response",None),
+                                                 getattr(exc,"details",None) or str(exc),self.db_path)
                     if cat in ("rate_limit", "credits_exhausted", "auth_failure"):
                         continue
                     raise ProviderFailureError(spec.id, cat, str(exc)) from exc
@@ -468,7 +478,10 @@ class ProviderFailoverManager:
         first_failed_provider = ""
         first_failed_reason = ""
 
+        budget_stop = None
         for spec in providers:
+            if budget_stop is not None and not spec.is_local:
+                continue
             avail, avail_reason = self.is_provider_available(spec)
             if not avail:
                 failed_reasons.append(f"{spec.id}:{avail_reason}")
@@ -485,9 +498,9 @@ class ProviderFailoverManager:
             for attempt in range(max_transient_retries + 1):
                 if before_attempt:
                     before_attempt()
-                if not spec.is_local:
-                    api_quota.status(self.db_path, reserve=True)
                 try:
+                    if not spec.is_local:
+                        api_quota.status(self.db_path, reserve=True)
                     attempted.append(spec.id)
                     text = self._invoke_provider(spec, prompt, system_instruction)
                     if not isinstance(text, str) or not text.strip():
@@ -511,14 +524,25 @@ class ProviderFailoverManager:
                         "switch_reason": first_failed_reason,
                         "attempted": attempted,
                     }
-                except (api_quota.BudgetExceeded,api_quota.BudgetUnavailable):
+                except api_quota.BudgetExceeded as exc:
+                    budget_stop = exc
+                    if not first_failed_provider:
+                        first_failed_provider, first_failed_reason = spec.id, "request_budget"
+                    break
+                except api_quota.BudgetUnavailable:
                     raise
                 except Exception as exc:
                     cat = exc.category if isinstance(exc, ProviderFailureError) else classify_http_or_exception(exc)
                     if cat in ("timeout", "network_failure", "service_overload") and attempt < max_transient_retries:
                         time.sleep(min(1.5, 0.25 * (2 ** attempt) + random.uniform(0.05, 0.2)))
                         continue
-                    self.record_failure(spec, cat, str(exc))
+                    cooldown = None
+                    if cat == "rate_limit" and spec.id == "gemini":
+                        waits = [gemini_limits.remaining(k, spec.model, self.db_path)
+                                 for k in self.settings.all_gemini_keys()]
+                        if waits and min(waits)>0:
+                            cooldown = min(waits)
+                    self.record_failure(spec, cat, cat, cooldown_override=cooldown)
                     failed_reasons.append(f"{spec.id}:{cat}")
                     if cat == "credits_exhausted":
                         credits_hit = True
@@ -527,6 +551,8 @@ class ProviderFailoverManager:
                         first_failed_reason = cat
                     break
 
+        if budget_stop is not None:
+            raise budget_stop
         raise AllProvidersUnavailableError(
             "All compatible AI providers failed or are cooling down: " + ", ".join(failed_reasons),
             credits_exhausted=credits_hit,

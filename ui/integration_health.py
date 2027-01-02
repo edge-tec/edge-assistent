@@ -20,15 +20,20 @@ MEANINGS = DETAIL
 
 def render_health(settings):
     with st.expander("API ও Integration Status", expanded=True):
-        st.caption("সেভ করা সেটিংস পরীক্ষা করুন। Gemini-তে ছোট একটি টেক্সট অনুরোধ ও অন্য সেবায় তথ্য পড়ার অনুরোধ যাবে। Gemini কোটা লাগতে পারে। কোনো পোস্ট বা মেসেজ পাঠানো হবে না।")
+        st.caption("সেভ করা সেটিংস পরীক্ষা করুন। সক্রিয় AI মডেলগুলোর ছোট অনুরোধে কোটা বা খরচ লাগতে পারে। বাংলা অডিও ও SMTP লগইনও যাচাই হবে। কোনো পোস্ট বা মেসেজ পাঠানো হবে না।")
         live = st.button("⚡ One-Click Test All APIs", type="primary", icon=":material/network_check:", key="integration_check")
         with st.spinner("সংযোগ যাচাই হচ্ছে…"):
             report = integration_status(settings, live=live)
         states = report["states"]
         names = report.get("names") or {}
+        previous = report.get("previous")
+        if previous:
+            from datetime import datetime
+            st.caption(f'আগের পরীক্ষা {datetime.fromtimestamp(previous["checked_at"]):%Y-%m-%d %H:%M:%S} · বর্তমান সংযোগ আবার যাচাই করুন।')
         st.table(
             [
                 {
+                    **({"আগের ফল": previous["states"][k]} if previous else {}),
                     "Service": f"{label} ({names[k]})" if names.get(k) else label,
                     "স্ট্যাটাস": STATUS.get(states[k], "🟡 Unverified"),
                     "অর্থ": MEANINGS.get(states[k], "সেটিংস আছে, যাচাই হয়নি"),

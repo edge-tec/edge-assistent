@@ -53,7 +53,7 @@ class ScheduleCreateRequest(BaseModel):
     schedule_spec: str = "09:00"
     task_type: str = "video_production"
     instructions: str
-    queue_name: str = "rendering"
+    queue_name: str = ""
     priority: int = Field(default=55, ge=1, le=100)
     missed_policy: str = "run_once"
     config: dict[str, Any] = Field(default_factory=dict)
@@ -213,7 +213,12 @@ def api_list_schedules() -> dict[str, Any]:
 @router.post("/schedules")
 def api_create_schedule(req: ScheduleCreateRequest) -> dict[str, Any]:
     sched = PersistentTaskScheduler(live_settings())
-    row = sched.create_schedule(**req.model_dump())
+    try:
+        params = req.model_dump()
+        params["queue_name"] = req.queue_name.strip() or _default_queue_for(req.task_type)
+        row = sched.create_schedule(**params)
+    except (ValueError, OverflowError):
+        raise HTTPException(422, "Invalid schedule, time or instructions") from None
     return {"ok": True, "schedule": row}
 
 
