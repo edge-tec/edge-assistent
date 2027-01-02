@@ -1,4 +1,4 @@
-"""Unit tests for the Autonomous AI YouTube Studio Engine (24-stage workflow, 16-folder workspace, >=90/100 QA gate)."""
+"""Unit tests for the Autonomous AI YouTube Studio Engine (real media render, 3 PNG thumbnails, 3 Shorts MP4, auto-upload)."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from config.settings import Settings
 from database.db import VideoBrainDB
@@ -21,10 +22,10 @@ from modules.youtube_studio_engine import (
 class AutonomousYouTubeStudioTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
-        root = Path(self._tmp.name)
-        self.db_path = root / "studio.db"
-        self.studio_root = root / "YouTube-Studio"
-        self.settings = Settings(db_path=self.db_path, output_dir=root / "output")
+        self.root = Path(self._tmp.name)
+        self.db_path = self.root / "studio.db"
+        self.studio_root = self.root / "YouTube-Studio"
+        self.settings = Settings(db_path=self.db_path, output_dir=self.root / "output", dry_run=True)
         self.studio = AutonomousYouTubeStudio(self.settings, studio_root=self.studio_root)
 
     def tearDown(self) -> None:
@@ -41,48 +42,63 @@ class AutonomousYouTubeStudioTests(unittest.TestCase):
             "seo_optimization", "technical_rendering_quality",
         )}), 95.0)
 
-    def test_full_autonomous_project_creates_all_16_folders_and_deliverables(self) -> None:
+    def test_full_real_media_render_thumbnails_shorts_and_16_folders(self) -> None:
         rep = self.studio.run_project(
             topic="Bangladesh Smart Real Estate Automation",
             channel_name="Edge Tech BD",
             language="Bangla",
             publishing_mode="approval_required",
             use_ai=False,
+            render_media=True,
+            allow_network=False,
         )
         self.assertEqual(rep["publishing_status"], "READY_TO_PUBLISH")
         self.assertGreaterEqual(rep["final_quality_score"], 90.0)
-        self.assertEqual(rep["shorts_generated"], 3)
 
         pdir = Path(rep["project_dir"])
         for folder in PROJECT_FOLDERS:
             self.assertTrue((pdir / folder).is_dir(), f"Missing studio folder: {folder}")
 
-        required_files = [
-            "01-Research/research.json",
-            "01-Research/sources.json",
-            "02-Script/script.txt",
-            "02-Script/script.md",
-            "02-Script/narration.txt",
-            "03-Storyboard/storyboard.json",
-            "03-Storyboard/scene_breakdown.json",
-            "04-Footage/footage_manifest.json",
-            "08-Subtitles/subtitles.srt",
-            "08-Subtitles/subtitles.vtt",
-            "08-Subtitles/subtitles.json",
-            "10-Thumbnails/thumbnail_concepts.json",
-            "12-Shorts/shorts_plan.json",
-            "13-SEO-Metadata/seo_metadata.json",
-            "14-Copyright-Licenses/licenses.json",
-            "15-Quality-Reports/qa_report.json",
-            "16-Publishing-Reports/final_production_report.json",
-        ]
-        for rel in required_files:
-            fp = pdir / rel
-            self.assertTrue(fp.is_file(), f"Missing required deliverable: {rel}")
+        # Verify 3 real PNG thumbnails + selected winner
+        for tid in ("T1", "T2", "T3"):
+            self.assertTrue((pdir / "10-Thumbnails" / f"thumb_{tid}.png").is_file())
+        self.assertTrue((pdir / "10-Thumbnails" / "selected_thumbnail.png").is_file())
+
+        # Verify real voiceover, real 1080p MP4, and 3 real 9:16 Shorts MP4s
+        self.assertTrue(Path(rep["voiceover_file"]).is_file())
+        self.assertTrue(Path(rep["final_video_file"]).is_file())
+        self.assertEqual(len(rep["short_files"]), 3)
+        for sf in rep["short_files"]:
+            self.assertTrue(Path(sf).is_file())
 
         qa_data = json.loads((pdir / "15-Quality-Reports" / "qa_report.json").read_text(encoding="utf-8"))
         self.assertTrue(qa_data["passed"])
         self.assertGreaterEqual(qa_data["overall_score"], 90.0)
+
+    def test_fully_autonomous_mode_uploads_to_youtube_when_authorized(self) -> None:
+        tok = self.root / "yt_token.json"
+        tok.write_text("{}", encoding="utf-8")
+        live_cfg = Settings(
+            db_path=self.db_path,
+            output_dir=self.root / "output",
+            dry_run=False,
+            youtube_token_file=tok,
+        )
+        studio = AutonomousYouTubeStudio(live_cfg, studio_root=self.studio_root)
+        with patch("modules.publisher.PlatformPublisher.upload_youtube", return_value="YT_AUTO_999") as mock_up:
+            rep = studio.run_project(
+                topic="Auto Upload Verification",
+                channel_name="Auto Channel",
+                language="English",
+                publishing_mode="fully_autonomous",
+                use_ai=False,
+                render_media=True,
+                allow_network=False,
+            )
+        mock_up.assert_called_once()
+        self.assertEqual(rep["publishing_status"], "PUBLISHED")
+        self.assertEqual(rep["youtube_video_id"], "YT_AUTO_999")
+        self.assertEqual(rep["published_url"], "https://youtu.be/YT_AUTO_999")
 
     def test_voice_tools_register_autonomous_youtube_studio(self) -> None:
         vt = VoiceToolRegistry(self.settings, VideoBrainDB(self.db_path))

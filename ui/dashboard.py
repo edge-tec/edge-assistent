@@ -1490,20 +1490,29 @@ if active_page == "yt_studio":
                 format_func=lambda m: {"draft": "Draft Mode", "approval_required": "Approval Required Mode", "fully_autonomous": "Fully Autonomous Mode"}.get(m, m),
             )
             ys_topic = st.text_input("Video Topic (leave blank for auto-selected opportunity)", placeholder="e.g., How AI Agents Automate Real Estate in Bangladesh")
+            ys_render = st.checkbox("🎬 Render Real Media (Voiceover + Footage + 1080p MP4 -14 LUFS + 3 PNG Thumbnails + 3 Shorts MP4)", value=True)
             if st.form_submit_button("🚀 Run Autonomous YouTube Studio Pipeline", type="primary", width="stretch"):
                 studio_eng.upsert_channel(channel_name=ys_ch, niche=ys_niche, language=ys_lang, publishing_mode=ys_mode)
-                with st.spinner("Executing full autonomous production pipeline & >=90/100 QA gate..."):
-                    rep = studio_eng.run_project(topic=ys_topic, channel_name=ys_ch, language=ys_lang, publishing_mode=ys_mode)
+                with st.spinner("Executing full autonomous production pipeline, media rendering & >=90/100 QA gate..."):
+                    rep = studio_eng.run_project(
+                        topic=ys_topic,
+                        channel_name=ys_ch,
+                        language=ys_lang,
+                        publishing_mode=ys_mode,
+                        render_media=ys_render,
+                    )
                 st.success(
                     f"✅ Project `{rep['project_id']}` -> **{rep['publishing_status']}** | "
                     f"Opportunity: **{rep['topic_opportunity_score']}/100** | QA Gate: **{rep['final_quality_score']}/100** | "
                     f"Shorts: **{rep['shorts_generated']}**"
                 )
+                if rep.get("published_url"):
+                    st.markdown(f"📺 **Published on YouTube:** {rep['published_url']}")
                 st.caption(f"📁 16-Folder Workspace: `{rep['project_dir']}`")
                 st.rerun()
 
     with ys_c2:
-        st.markdown("#### 📊 Recent Studio Projects & QA Reports")
+        st.markdown("#### 📊 Recent Studio Projects, Media & QA Reports")
         projs = studio_eng.list_projects(limit=20)
         if not projs:
             st.info("No Autonomous YouTube Studio projects yet. Launch your first production on the left.")
@@ -1514,10 +1523,20 @@ if active_page == "yt_studio":
                     expanded=False,
                 ):
                     st.markdown(f"**Channel:** {p['channel_name']} | **Mode:** `{p['publishing_mode']}` | **Opportunity Score:** `{p['opportunity_score']}/100`")
+                    if p.get("published_url"):
+                        st.markdown(f"📺 **YouTube URL:** {p['published_url']}")
                     st.code(p.get("project_dir", ""), language="text")
                     try:
                         rep_data = json.loads(p.get("report_json") or "{}")
                         if rep_data:
+                            tfiles = [tf for tf in (rep_data.get("thumbnail_files") or []) if tf and Path(tf).is_file()]
+                            if tfiles:
+                                tcols = st.columns(len(tfiles))
+                                for tc, tf in zip(tcols, tfiles):
+                                    tc.image(tf, caption=Path(tf).name, width="stretch")
+                            fvid = rep_data.get("final_video_file") or ""
+                            if fvid and Path(fvid).is_file():
+                                st.video(fvid)
                             st.json(rep_data)
                     except Exception:
                         pass
