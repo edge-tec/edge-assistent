@@ -41,7 +41,7 @@ class Settings:
     subtitle_highlight_color: str = field(
         default_factory=lambda: os.getenv("SUBTITLE_HIGHLIGHT_COLOR", "yellow").strip().lower()
     )
-    footage_only: bool = field(default_factory=lambda: _as_bool(os.getenv("FOOTAGE_ONLY"), default=False))
+    footage_only: bool = field(default_factory=lambda: _as_bool(os.getenv("FOOTAGE_ONLY"), default=True))
     transition: str = field(default_factory=lambda: os.getenv("VIDEO_TRANSITION", "auto").strip().lower())
     video_profile: str = "auto"
     video_skill: str | None = None  # None inherits the saved default, empty explicitly disables it.
@@ -108,8 +108,45 @@ class Settings:
     voice_fallback_key: str = field(default_factory=lambda: os.getenv("VOICE_FALLBACK_KEY", "").strip())
     voice_fallback_stt: str = field(default_factory=lambda: os.getenv("VOICE_FALLBACK_STT", "").strip())
 
+    # Advanced Multi-Provider Human-Like Voice Engine & Subtitle/Hybrid Render Settings
+    voice_engine_mode: str = field(
+        default_factory=lambda: os.getenv("VOICE_ENGINE_MODE", "auto_smart").strip().lower()
+    )
+    voice_quality_min_score: int = field(
+        default_factory=lambda: int(os.getenv("VOICE_QUALITY_MIN_SCORE", "85"))
+    )
+    voice_target_score: int = field(
+        default_factory=lambda: int(os.getenv("VOICE_TARGET_SCORE", "95"))
+    )
+    elevenlabs_api_key: str = field(default_factory=lambda: os.getenv("ELEVENLABS_API_KEY", "").strip())
+    elevenlabs_voice_id: str = field(
+        default_factory=lambda: os.getenv("ELEVENLABS_VOICE_ID", "pNInz6obpgDQGcFmaJgB").strip()
+    )
+    elevenlabs_model: str = field(
+        default_factory=lambda: os.getenv("ELEVENLABS_MODEL", "eleven_multilingual_v2").strip()
+    )
+    openai_tts_model: str = field(
+        default_factory=lambda: os.getenv("OPENAI_TTS_MODEL", "gpt-4o-mini-tts").strip()
+    )
+    openai_tts_voice: str = field(default_factory=lambda: os.getenv("OPENAI_TTS_VOICE", "onyx").strip())
+    google_cloud_tts_key: str = field(default_factory=lambda: os.getenv("GOOGLE_CLOUD_TTS_KEY", "").strip())
+    azure_speech_key: str = field(default_factory=lambda: os.getenv("AZURE_SPEECH_KEY", "").strip())
+    azure_speech_region: str = field(default_factory=lambda: os.getenv("AZURE_SPEECH_REGION", "eastus").strip())
+    cartesia_api_key: str = field(default_factory=lambda: os.getenv("CARTESIA_API_KEY", "").strip())
+    cartesia_voice_id: str = field(default_factory=lambda: os.getenv("CARTESIA_VOICE_ID", "").strip())
+    kokoro_tts_url: str = field(default_factory=lambda: os.getenv("KOKORO_TTS_URL", "").strip().rstrip("/"))
+    coqui_xtts_url: str = field(default_factory=lambda: os.getenv("COQUI_XTTS_URL", "").strip().rstrip("/"))
+    piper_model_path: str = field(default_factory=lambda: os.getenv("PIPER_MODEL_PATH", "").strip())
+    whisper_backend: str = field(default_factory=lambda: os.getenv("WHISPER_BACKEND", "auto").strip().lower())
+    whisper_model: str = field(default_factory=lambda: os.getenv("WHISPER_MODEL", "whisper-large-v3-turbo").strip())
+    ffmpeg_hwaccel: str = field(default_factory=lambda: os.getenv("FFMPEG_HWACCEL", "auto").strip().lower())
+    hyperframes_enabled: bool = field(
+        default_factory=lambda: _as_bool(os.getenv("HYPERFRAMES_ENABLED"), default=True)
+    )
+
     # Stock Footage & Free Media APIs
     pexels_api_key: str = field(default_factory=lambda: os.getenv("PEXELS_API_KEY", "").strip())
+    pixabay_api_keys: str = field(default_factory=lambda: os.getenv("PIXABAY_API_KEYS", "").strip())
     pixabay_api_key: str = field(default_factory=lambda: os.getenv("PIXABAY_API_KEY", "").strip())
     unsplash_access_key: str = field(default_factory=lambda: os.getenv("UNSPLASH_ACCESS_KEY", "").strip())
     freesound_api_key: str = field(default_factory=lambda: os.getenv("FREESOUND_API_KEY", "").strip())
@@ -188,6 +225,10 @@ class Settings:
                                             for p in profiles) if isinstance(profiles, list) else False
             except (OSError, ValueError):
                 self.use_cloned_voice = False
+
+    def all_pixabay_keys(self):
+        from modules.pixabay import keys
+        return keys(self.pixabay_api_key,self.pixabay_api_keys)
 
     def all_gemini_keys(self) -> list[str]:
         """Return deduplicated ordered list of primary + backup Gemini API keys for auto-rotation."""

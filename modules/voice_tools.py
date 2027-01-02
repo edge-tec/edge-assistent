@@ -766,7 +766,7 @@ class VoiceToolRegistry:
                     results[k] = {"connected": False, "error": str(exc)[:100]}
 
         results["stock_media"] = {
-            "pixabay": bool(cfg.pixabay_api_key),
+            "pixabay": bool(cfg.all_pixabay_keys()),
             "pexels": bool(cfg.pexels_api_key),
             "unsplash": bool(cfg.unsplash_access_key),
             "freesound": bool(cfg.freesound_api_key),
@@ -1496,6 +1496,32 @@ class VoiceToolRegistry:
         self.triggered_actions.append("get_autonomous_tasks_dashboard()")
         return PersistentTaskEngine(self.settings).dashboard_summary()
 
+    def audit_voice_engine(self) -> dict[str, Any]:
+        """Audit configured neural voice providers (ElevenLabs, OpenAI TTS, Azure Neural, Gemini TTS, Edge Neural, local) and voice QA status."""
+        from modules.voice_engine import HumanVoiceEngine
+        self.triggered_actions.append("audit_voice_engine()")
+        return HumanVoiceEngine(self.settings).audit_existing_voice_system()
+
+    def update_pronunciation_dictionary(self, term: str, spoken: str, locale: str = "bn-BD") -> dict[str, Any]:
+        """Add or update a Bengali (bn-BD) or English pronunciation correction in the persistent dictionary."""
+        from modules.voice_engine import PronunciationDictionary
+        self.triggered_actions.append(f"update_pronunciation_dictionary({term})")
+        pd = PronunciationDictionary()
+        entries = pd.set_entry(term, spoken, locale=locale)
+        return {"ok": True, "term": term, "spoken": spoken, "locale": locale, "total_entries": len(entries)}
+
+    def get_hybrid_studio_capabilities(self) -> dict[str, Any]:
+        """Return installed HyperFrames CLI status, FFmpeg hardware encoders, 11 render profiles, and Whisper subtitle backends."""
+        from modules.hybrid_video_engine import RENDER_PROFILES, detect_ffmpeg_encoders, detect_hyperframes_cli
+        from modules.subtitle_engine import WhisperSubtitleEngine
+        self.triggered_actions.append("get_hybrid_studio_capabilities()")
+        return {
+            "hyperframes": detect_hyperframes_cli(),
+            "ffmpeg": detect_ffmpeg_encoders(self.settings.ffmpeg_hwaccel),
+            "render_profiles": list(RENDER_PROFILES.keys()),
+            "whisper_backends": WhisperSubtitleEngine(self.settings).available_backends(),
+        }
+
     def _tracked(self, fn):
         from functools import wraps
         @wraps(fn)
@@ -1580,5 +1606,8 @@ class VoiceToolRegistry:
             self.get_youtube_studio_projects_status,
             self.submit_autonomous_task,
             self.get_autonomous_tasks_dashboard,
+            self.audit_voice_engine,
+            self.update_pronunciation_dictionary,
+            self.get_hybrid_studio_capabilities,
         ]
         return [self._tracked(f) for f in tools]

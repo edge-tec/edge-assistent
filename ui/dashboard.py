@@ -120,6 +120,7 @@ MENU_GROUPS = [
         "STUDIO",
         [
             ("yt_studio", "Autonomous YT Studio", ":material/movie_edit:"),
+            ("voice_render_studio", "Voice & Render Studio", ":material/record_voice_over:"),
             ("studio", "Video Studio", ":material/smart_display:"),
             ("skills", "Skill Studio", ":material/school:"),
             ("video_folder", "Video Library", ":material/video_library:"),
@@ -371,6 +372,10 @@ if active_page == "voice":
 if active_page == "skills":
     from ui.skill_studio import render_skills
     render_skills(settings)
+
+if active_page == "voice_render_studio":
+    from ui.voice_subtitle_studio import render_voice_subtitle_render_studio
+    render_voice_subtitle_render_studio(settings, save_env_fn=save_env_settings)
 
 if active_page == "studio":
     from ui.skill_studio import studio_selector
@@ -1218,6 +1223,9 @@ if active_page == "settings":
         s3, s4 = st.columns(2)
         with s3:
             f_pixabay = st.text_input("Pixabay API Key", value=settings.pixabay_api_key, type="password")
+            f_pixabay_keys = st.text_input(
+                "Backup Pixabay API Keys", value=settings.pixabay_api_keys, type="password",
+                help="অনুমোদিত অতিরিক্ত কী কমা দিয়ে লিখুন। একটি কী সীমায় পৌঁছালে পরেরটি ব্যবহার হবে।")
             f_pexels = st.text_input("Pexels API Key (Optional)", value=settings.pexels_api_key, type="password")
             f_unsplash = st.text_input(
                 "Unsplash Access Key (Free HD Photos + Ken Burns)",
@@ -1386,7 +1394,8 @@ if active_page == "settings":
                 "TTS_VOICE": f_tts_voice,
                 "BANGLA_TTS_VOICE": f_tts_voice,
                 "USE_CLONED_VOICE": "true" if f_use_clone and default_clone else "false",
-                "PIXABAY_API_KEY": f_pixabay,
+                "PIXABAY_API_KEY": f_pixabay.strip(),
+                "PIXABAY_API_KEYS": f_pixabay_keys.strip(),
                 "PEXELS_API_KEY": f_pexels,
                 "UNSPLASH_ACCESS_KEY": f_unsplash,
                 "FREESOUND_API_KEY": f_freesound,

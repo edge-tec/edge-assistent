@@ -228,6 +228,10 @@ from api.task_api import router as task_router
 for _tr in task_router.routes:
     app.add_api_route(_tr.path, _tr.endpoint, methods=list(_tr.methods))
 
+from api.hybrid_studio_api import router as hybrid_studio_router
+for _hr in hybrid_studio_router.routes:
+    app.add_api_route(_hr.path, _hr.endpoint, methods=list(_hr.methods))
+
 
 @app.get("/privacy", response_class=HTMLResponse)
 def privacy_policy_page() -> HTMLResponse:
