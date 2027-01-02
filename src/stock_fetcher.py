@@ -12,7 +12,6 @@ import requests
 logger = logging.getLogger(__name__)
 
 PEXELS_VIDEO_SEARCH_URL = "https://api.pexels.com/videos/search"
-PIXABAY_VIDEO_SEARCH_URL = "https://pixabay.com/api/videos/"
 
 
 class StockFootageFetcher:
@@ -109,27 +108,8 @@ class StockFootageFetcher:
         min_duration: int = 3,
         max_retries: int = 2,
     ) -> tuple[int, str] | None:
-        params = {
-            "key": self._api_key,
-            "q": query[:100],
-            "per_page": 10,
-            "safesearch": "true",
-        }
-        hits: list[dict[str, Any]] = []
-        for attempt in range(1, max_retries + 1):
-            resp = self._session.get(
-                PIXABAY_VIDEO_SEARCH_URL,
-                params=params,
-                timeout=self._timeout,
-            )
-            if resp.status_code == 429 and attempt < max_retries:
-                logger.warning("Pixabay rate limit hit (429). Retrying after backoff...")
-                time.sleep(2 * attempt)
-                continue
-            resp.raise_for_status()
-            payload = resp.json()
-            hits = payload.get("hits", [])
-            break
+        from modules.pixabay import Pixabay
+        hits = Pixabay(self._api_key).search(query,10,self._timeout)
 
         if not hits:
             return None

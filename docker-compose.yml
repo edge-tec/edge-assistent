@@ -16,6 +16,7 @@ services:
     volumes:
       - ./database:/app/database
       - ./output:/app/output
+      - ./videos:/app/videos
       - ./voices:/app/voices
       - ./assets:/app/assets
       - ./logs:/app/logs

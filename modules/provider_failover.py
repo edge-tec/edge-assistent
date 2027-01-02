@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import logging
 import random
+import re
+from modules import api_quota
 import sqlite3
 import threading
 import time
@@ -332,7 +334,7 @@ class ProviderFailoverManager:
                     updated_at = ?
                 WHERE provider_id = ?
                 """,
-                (penalty, new_status, fails, now + cooldown, f"{category}: {error_text[:200]}", now, spec.id),
+                (penalty, new_status, fails, now + cooldown, category, now, spec.id),
             )
 
     def reset_provider(self, provider_id: str) -> None:
@@ -359,7 +361,9 @@ class ProviderFailoverManager:
             from google.genai import types
             keys = self.settings.all_gemini_keys() or [spec.api_key]
             last_exc: Exception | None = None
-            for k in keys:
+            for index,k in enumerate(keys):
+                if index:
+                    api_quota.status(self.db_path,reserve=True)
                 try:
                     client = genai.Client(api_key=k, http_options={"retry_options": {"attempts": 1}, "timeout": timeout[1] * 1000})
                     resp = client.models.generate_content(
@@ -441,12 +445,17 @@ class ProviderFailoverManager:
         preferred_provider: str = "",
         on_switch: Callable[[str, str, str], None] | None = None,
         max_transient_retries: int = 1,
+        output_schema=None,
+        before_attempt: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         """
         Execute an AI request across all healthy configured providers with context preservation,
         circuit breakers, jittered retries, and automatic failover logging.
         """
         providers = self.configured_providers()
+        if output_schema:
+            providers = [p for p in providers if "json" in p.capabilities]
+            system_instruction += "\nUse this JSON schema: " + json.dumps(output_schema.model_json_schema())
         if preferred_provider:
             providers.sort(key=lambda p: 0 if p.id == preferred_provider else 1)
 
@@ -474,9 +483,21 @@ class ProviderFailoverManager:
                 on_switch(first_failed_provider, spec.id, first_failed_reason)
 
             for attempt in range(max_transient_retries + 1):
+                if before_attempt:
+                    before_attempt()
+                if not spec.is_local:
+                    api_quota.status(self.db_path, reserve=True)
                 try:
                     attempted.append(spec.id)
                     text = self._invoke_provider(spec, prompt, system_instruction)
+                    if not isinstance(text, str) or not text.strip():
+                        raise ProviderFailureError(spec.id,"empty_response","No content")
+                    if output_schema:
+                        text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip(),flags=re.I)
+                        try:
+                            text = output_schema.model_validate_json(text).model_dump_json()
+                        except ValueError:
+                            raise ProviderFailureError(spec.id,"invalid_response","Schema mismatch") from None
                     self.record_success(spec, est_tokens=max(200, (len(prompt) + len(text)) // 4))
                     if first_failed_provider and first_failed_provider != spec.id:
                         self.log_failover(task_id, first_failed_provider, spec.id, first_failed_reason)
@@ -490,6 +511,8 @@ class ProviderFailoverManager:
                         "switch_reason": first_failed_reason,
                         "attempted": attempted,
                     }
+                except (api_quota.BudgetExceeded,api_quota.BudgetUnavailable):
+                    raise
                 except Exception as exc:
                     cat = exc.category if isinstance(exc, ProviderFailureError) else classify_http_or_exception(exc)
                     if cat in ("timeout", "network_failure", "service_overload") and attempt < max_transient_retries:

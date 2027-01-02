@@ -32,3 +32,5 @@ youtube_client_secrets.json
 
 # Local channel production workspaces
 /videos/
+/storage/
+database/task_state_backup.json

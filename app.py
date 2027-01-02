@@ -67,7 +67,10 @@ with st.sidebar:
         format_func=lambda p: "Pixabay (Instant Free API Key)" if p == "pixabay" else "Pexels",
     )
 
+    stock_backups = ""
     if stock_provider == "pixabay":
+        stock_backups = st.text_input("Pixabay backup keys (comma-separated)",type="password",
+                                      value=os.getenv("PIXABAY_API_KEYS",""))
         stock_key = st.text_input(
             "Pixabay API Key",
             value=os.getenv("PIXABAY_API_KEY", ""),
@@ -244,6 +247,7 @@ def _build_pipeline_config() -> PipelineConfig:
         gemini_api_key=gemini_key.strip(),
         gemini_model=gemini_model,
         stock_provider=stock_provider,
+        pixabay_api_keys=stock_backups.strip(),
         pixabay_api_key=stock_key.strip() if stock_provider == "pixabay" else "",
         pexels_api_key=stock_key.strip() if stock_provider == "pexels" else "",
         language=language,

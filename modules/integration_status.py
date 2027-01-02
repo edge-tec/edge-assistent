@@ -10,6 +10,7 @@ from urllib.parse import quote
 
 import requests
 from modules import gemini_limits, api_quota
+from modules.pixabay import Pixabay, Unavailable
 
 _lock = threading.Lock()
 TTL = 60
@@ -22,7 +23,7 @@ SERVICES = {
     "inhouse_ollama": ("In-House AI · Ollama (Zero Limit)","100% local private AI"),
     "youtube_data": ("YouTube Data · channel","Public channel lookup"),
     "youtube_oauth": ("YouTube OAuth · channel","Sign in again if expired"),
-    "pixabay": ("Pixabay · video search","Pexels"),
+    "pixabay": ("Pixabay · video search","Backup keys → Pexels"),
     "pexels": ("Pexels · video list","Pixabay"),
     "facebook_page": ("Facebook · page","Page identity only"),
     "tolet24_api": ("ToLet24 · Edge API v1","searchListings · knowledge · areas"),
@@ -37,6 +38,11 @@ SERVICES = {
     "voice_tts": ("Bangla voice · manual preview","Cloned voice → Bangla Neural"),
 }
 DETAIL = {
+    "dns_error":"DNS থেকে সার্ভারের ঠিকানা পাওয়া যায়নি",
+    "tls_error":"TLS সার্টিফিকেট যাচাই ব্যর্থ",
+    "proxy_error":"প্রক্সিতে সংযোগ ব্যর্থ",
+    "websocket_error":"ভয়েস সার্ভার WebSocket সংযোগ গ্রহণ করেনি",
+    "disconnected":"সংযোগ বিচ্ছিন্ন হয়েছে",
     "connected":"লাইভ যাচাই সফল", "missing":"সেটিংস অসম্পূর্ণ বা বন্ধ",
     "quota_limited":"অ্যাপের অনুরোধসীমা পূর্ণ",
     "rate_limited":"সাময়িক সীমা বা কোটা পূর্ণ", "access_denied":"অনুমতি পাওয়া যায়নি",
@@ -64,7 +70,7 @@ def credentials(cfg):
         "inhouse_ollama": (cfg.inhouse_llm_url, cfg.inhouse_llm_model) if cfg.inhouse_llm_enabled else ("", ""),
         "youtube_data": (cfg.youtube_api_key, cfg.youtube_channel_id),
         "youtube_oauth": (oauth, cfg.youtube_channel_id or "*"),
-        "pixabay": (cfg.pixabay_api_key,),
+        "pixabay": cfg.all_pixabay_keys() or ("",),
         "pexels": (cfg.pexels_api_key,),
         "facebook_page": (cfg.fb_page_access_token, cfg.fb_page_id),
         "tolet24_api": (cfg.tolet24_api_key, cfg.tolet24_api_base) if cfg.tolet24_fb_assistant else ("", ""),
@@ -119,7 +125,15 @@ def _probe(name, values, path=None):
             response = requests.get("https://freesound.org/apiv2/search/text/",
                 headers={"Authorization":"Token "+key},params={"query":"ambient","page_size":1},**options)
         elif name == "pixabay":
-            response = requests.get("https://pixabay.com/api/videos/", params={"key":key,"per_page":3}, **options)
+            try:
+                pool = Pixabay(values,path)
+                pool.search("river",3,6)
+                if pool.cached and not any(row["state"]=="connected" and time.time()-row["checked_at"]<TTL
+                                           for row in pool.status()):
+                    return "unverified"
+                return "connected"
+            except Unavailable as exc:
+                return exc.state
         elif name == "pexels":
             response = requests.get("https://api.pexels.com/videos/popular", params={"per_page":1},
                                     headers={"Authorization":key}, **options)
@@ -227,8 +241,14 @@ def integration_status(cfg, live=False):
     timings = {}
     resolved_names = {}
     def waits():
-        return {name:seconds for name,value in values.items() if all(value)
+        waits_by_service = {name:seconds for name,value in values.items() if all(value) and name!="pixabay"
                 and (seconds:=gemini_limits.remaining(*_identity(name,value),path=cfg.db_path))}
+        pixabay = Pixabay(values["pixabay"],cfg.db_path)
+        if pixabay.keys and pixabay.path.exists():
+            seconds = pixabay.rate_wait()
+            if seconds:
+                waits_by_service["pixabay"] = seconds
+        return waits_by_service
     with _lock:
         paused=waits()
         ready=[]

@@ -56,21 +56,18 @@ def proofread(script,generate,directory):
     return len(changed)
 
 
-def neural(text,voice,folder):
-    import edge_tts
+def neural(text,voice,folder, *, timeout=120):
+    from modules.media_connection import save_speech, failure
     if not voice.startswith("bn-") or not voice.endswith("Neural"):
         raise VideoReviewRequired("Select a Bengali neural voice")
     clip = folder/"voice.mp3"
     marks = Path(str(clip)+".words")
-    async def save():
-        speech = edge_tts.Communicate(text,voice,rate="+0%",boundary="WordBoundary")
-        await asyncio.wait_for(speech.save(str(clip),str(marks)),timeout=120)
     try:
-        asyncio.run(save())
+        asyncio.run(save_speech(text, voice, "+0%", clip, marks, timeout))
         if clip.stat().st_size<100 or not marks.stat().st_size:
             raise ValueError("No speech timing")
     except Exception as exc:
-        raise ProvidersWaiting(300) from exc
+        raise ProvidersWaiting(60 if failure(exc) in ("dns_error","timeout","disconnected") else 300) from exc
     return clip,marks
 
 
@@ -111,3 +108,14 @@ def cues(text,marks,seconds,short):
     if clean(" ".join(c["text"] for c in output))!=clean(text):
         raise VideoReviewRequired("Bengali caption text mismatch")
     return output
+
+def verify_neural(voice):
+    """Run the same speech, signal and caption checks as the video worker."""
+    from tempfile import TemporaryDirectory
+    from modules.narration_quality import clean_pcm, RATE
+    text = "নদীর দুই পাশে সবুজ গাছ।"
+    with TemporaryDirectory() as directory:
+        clip, marks = neural(text,voice,Path(directory),timeout=20)
+        seconds = len(clean_pcm(clip))/(2*RATE)
+        cues(text,marks,seconds,False)
+        return clip.read_bytes(),round(seconds,2)

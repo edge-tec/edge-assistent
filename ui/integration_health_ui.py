@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from datetime import datetime, timezone
 from html import escape
 from typing import Callable
 
@@ -19,13 +20,73 @@ def _status_badge_html(status: str) -> str:
     st_key = (status or "").strip().lower()
     if st_key == "connected":
         return "<span style='display:inline-flex;align-items:center;gap:5px;padding:3px 10px;border-radius:999px;font-size:0.75rem;font-weight:700;background:#DCFCE7;color:#15803D;'>🟢 Connected</span>"
-    if st_key in ("unverified","timeout","network_error","invalid_response"):
+    if st_key in ("unverified","timeout","network_error","dns_error","tls_error","proxy_error","invalid_response"):
         return "<span style='display:inline-flex;align-items:center;gap:5px;padding:3px 10px;border-radius:999px;font-size:0.75rem;font-weight:700;background:#FEF9C3;color:#A16207;'>🟡 Unverified</span>"
     if st_key in ("rate_limited", "quota_limited"):
         return "<span style='display:inline-flex;align-items:center;gap:5px;padding:3px 10px;border-radius:999px;font-size:0.75rem;font-weight:700;background:#FFEDD5;color:#C2410C;'>🟠 Rate Limited</span>"
     if st_key in ("access_denied", "error"):
         return "<span style='display:inline-flex;align-items:center;gap:5px;padding:3px 10px;border-radius:999px;font-size:0.75rem;font-weight:700;background:#FEE2E2;color:#B91C1C;'>🔴 Access Denied</span>"
     return "<span style='display:inline-flex;align-items:center;gap:5px;padding:3px 10px;border-radius:999px;font-size:0.75rem;font-weight:700;background:#F1F5F9;color:#475569;'>⚪ Missing</span>"
+
+
+def _stock_status(pool):
+    rows = pool.status()
+    if not rows:
+        st.info("Settings থেকে Pixabay API Key যোগ করুন।")
+        return
+    st.dataframe([{
+        "Key": f"#{r['slot']}",
+        "Last result": r["state"],
+        "Remaining": r["remaining"],
+        "Retry in (s)": r["retry_seconds"],
+        "Last request (UTC)": datetime.fromtimestamp(r["checked_at"],timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+                              if r["checked_at"] else "—"
+    } for r in rows],hide_index=True,width="stretch")
+    eligible = next((r for r in rows if not r["retry_seconds"]),None)
+    if eligible:
+        st.caption(f"Next eligible key #{eligible['slot']} · A cached result uses no key.")
+    else:
+        st.warning(f"সব কী অপেক্ষায় আছে। পরবর্তী সুযোগ {min(r['retry_seconds'] for r in rows)} সেকেন্ড পরে।")
+
+
+def _media_checks(settings):
+    from modules.pixabay import Pixabay, Unavailable
+    from modules.bangla_studio import verify_neural
+    from modules.media_connection import failure
+    from modules.integration_status import DETAIL
+    pool = Pixabay(settings.all_pixabay_keys(),settings.db_path)
+    st.markdown("#### Pixabay & বাংলা Neural Voice")
+    st.caption("কী পরিবর্তন করতে Settings → Visual Quality খুলুন। তালিকা প্রতি ৫ সেকেন্ডে আপডেট হয়।")
+    if st.button("Check saved Pixabay keys",disabled=not pool.keys):
+        with st.spinner("Pixabay পরীক্ষা চলছে…"):
+            for index,key in enumerate(pool.keys,1):
+                try:
+                    probe = Pixabay((key,),settings.db_path)
+                    probe.search("river",3,6)
+                    if probe.cached:
+                        st.caption(f"Key #{index} · Cached result")
+                    else:
+                        st.success(f"Key #{index} · Live request passed")
+                except Unavailable as exc:
+                    st.warning(f"Key #{index} · {DETAIL.get(exc.state,exc.state)}")
+                    if exc.state in ("network_error","timeout","dns_error","tls_error","proxy_error"):
+                        break
+        st.caption("একই সফল সার্চের ফল ২৪ ঘণ্টা ক্যাশে থাকে। সর্বশেষ অনুরোধের সময় টেবিলে দেখুন।")
+    if hasattr(st,"fragment"):
+        st.fragment(run_every=5)(_stock_status)(pool)
+    else:
+        _stock_status(pool)
+    voice = settings.tts_voice if settings.tts_voice.startswith("bn-") else "bn-BD-NabanitaNeural"
+    if st.button(f"Test Bengali Neural Voice · {voice}"):
+        try:
+            with st.spinner("ভয়েস, অডিও ও শব্দের সময় যাচাই চলছে…"):
+                data,seconds = verify_neural(voice)
+        except Exception as exc:
+            cause = DETAIL.get(failure(exc),type(exc.__cause__ or exc).__name__)
+            st.error(f"বাংলা ভয়েস পরীক্ষা সফল হয়নি ({cause})। সংযোগ ও নির্বাচিত ভয়েস দেখুন।")
+        else:
+            st.success(f"ভয়েস ও শব্দের সময় যাচাই হয়েছে · {seconds} সেকেন্ড")
+            st.audio(data,format="audio/mp3")
 
 
 def render_integration_health_dashboard(
@@ -48,6 +109,7 @@ def render_integration_health_dashboard(
                 summary = engine.test_all_apis()
             st.success("✅ পরীক্ষা শেষ হয়েছে। প্রতিটি সেবার ফল নিচে দেখুন।")
 
+    _media_checks(settings)
     summary = summary or engine.get_saved_snapshots()
     telemetry = engine.get_quota_and_error_report()
 

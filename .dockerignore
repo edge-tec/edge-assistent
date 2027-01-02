@@ -18,6 +18,8 @@ youtube_client_secrets.json
 
 drafts/
 
+videos/
+database/task_state_backup*
 releases/
 .voice-local/
 sajin_video_project/

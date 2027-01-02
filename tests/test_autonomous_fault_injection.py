@@ -21,8 +21,8 @@ from modules.render_recovery import (
     SegmentRenderRecoveryEngine,
     VIDEO_PROJECT_SUBDIRS,
     probe_media_integrity,
-    run_recoverable_video_task,
 )
+from tests.render_fixture import run_recoverable_video_task
 from modules.task_engine import (
     ParallelTaskPool,
     PersistentTaskEngine,

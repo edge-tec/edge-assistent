@@ -253,7 +253,9 @@ class Ops:
         try:
             result = execute(job)
         except Exception as exc:
-            from modules.api_quota import BudgetExceeded
+            import subprocess
+            import requests
+            from modules.api_quota import BudgetExceeded, BudgetUnavailable
             from modules.gemini_limits import RateLimited
             from modules.media_engine import MissingVisuals
             with self.db() as db:
@@ -263,10 +265,16 @@ class Ops:
                         due=?,updated=? WHERE id=?""",(time.time()+max(1,exc.seconds),time.time(),job["id"]))
                     return True
                 recoverable = isinstance(exc,(ProvidersWaiting,RateLimited,MissingVisuals,InterruptedRender))
-                if job["kind"] in ("studio","episode","video") and isinstance(exc,(TimeoutError,ConnectionError)):
+                if job["kind"] in ("studio","episode","video") and isinstance(exc,(
+                        TimeoutError, ConnectionError, requests.Timeout, requests.ConnectionError,
+                        subprocess.TimeoutExpired, subprocess.CalledProcessError, BudgetUnavailable)):
+                    recoverable = True
+                if isinstance(exc,OSError) and exc.errno in (11,12,24,28):
                     recoverable = True
                 if stage=="running" and recoverable:
                     delay = min(3600,60*2**min(6,job["tries"]-1))
+                    if isinstance(exc,MissingVisuals) and getattr(exc,"stock_reset",0):
+                        delay = exc.stock_reset
                     db.execute("""UPDATE ops_jobs SET status='retry',error=?,due=?,updated=? WHERE id=?""",
                         (type(exc).__name__,time.time()+max(delay,getattr(exc,"seconds",60)),time.time(),job["id"]))
                     return True

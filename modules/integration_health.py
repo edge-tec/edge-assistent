@@ -178,7 +178,7 @@ class IntegrationHealthEngine:
 
     def _summarize(self, rows: list[dict[str, Any]]) -> dict[str, Any]:
         connected = sum(1 for r in rows if r["status"] == "connected")
-        unverified = sum(1 for r in rows if r["status"] in ("unverified","network_error","invalid_response","timeout"))
+        unverified = sum(1 for r in rows if r["status"] in ("unverified","network_error","dns_error","tls_error","proxy_error","invalid_response","timeout"))
         rate_limited = sum(1 for r in rows if r["status"] in ("rate_limited", "quota_limited"))
         access_denied = sum(1 for r in rows if r["status"] in ("access_denied", "error"))
         missing = sum(1 for r in rows if r["status"] in ("missing", "disconnected"))

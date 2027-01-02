@@ -113,10 +113,10 @@ class CalendarTests(unittest.TestCase):
 
     def test_footage_ranking_and_restrictions(self):
         from modules.media_engine import StockClient
-        client = StockClient(pixabay_key="fake")
+        client = StockClient(pixabay_key="fake",db_path=self.cfg.db_path)
         def hit(n,w,h,tags,duration):
             return dict(id=n,tags=tags,duration=duration,videos={"large":dict(url=str(n),width=w,height=h)})
-        response = Mock()
+        response = Mock(status_code=200,headers={})
         response.json.return_value = {"hits":[hit(1,1920,1080,"river",2),hit(2,1080,1920,"river",12),
             hit(3,1080,1920,"buildings",12),hit(4,1080,1920,"river",15)]}
         with patch("modules.media_engine.requests.get",return_value=response),patch.object(client,"_download") as download:

@@ -58,8 +58,8 @@ class EdgeTTSProvider(BaseTTSProvider):
         dest_mp3.parent.mkdir(parents=True, exist_ok=True)
 
         async def _run() -> None:
-            comm = edge_tts.Communicate(text=cleaned, voice=self._voice, rate=self._rate, boundary="WordBoundary")
-            await comm.save(str(dest_mp3),str(dest_mp3)+".words")
+            from modules.media_connection import save_speech
+            await save_speech(cleaned, self._voice, self._rate, dest_mp3, str(dest_mp3)+".words")
 
         try:
             asyncio.get_running_loop()
@@ -102,12 +102,39 @@ class ClonedOrEdgeTTSProvider(BaseTTSProvider):
         return self._engine.synthesize(text, output_stem)
 
 
+def screen_footage(path, orientation):
+    """Check decoded dimensions, temporal change and exposure before caching stock."""
+    try:
+        probe = subprocess.run(["ffprobe","-v","error","-select_streams","v:0",
+            "-show_entries","stream=width,height:format=duration","-of","json",str(path)],
+            capture_output=True,check=True,timeout=15)
+        data = json.loads(probe.stdout)
+        stream = data["streams"][0]
+        w,h = stream["width"],stream["height"]
+        seconds = float(data["format"]["duration"])
+        if orientation == "portrait":
+            w,h = h,w
+        if w < 1280 or h < 720 or seconds < 2:
+            return []
+        frames = shot_print(path,seconds)
+        pixels = [bytes.fromhex(frame) for frame in frames]
+        if len(pixels)!=3 or any(max(f)-min(f)<22 or not 12<sum(f)/len(f)<244 for f in pixels):
+            return []
+        if max(sum(abs(a-b) for a,b in zip(x,y))/len(x) for x,y in zip(pixels,pixels[1:])) < 1.2:
+            return []
+        return frames
+    except (OSError,subprocess.SubprocessError,ValueError,KeyError,IndexError,TypeError):
+        return []
+
+
 class StockClient:
     """Fetches watermark-free HD stock video clips from Pexels and/or Pixabay."""
 
-    def __init__(self, pexels_key: str = "", pixabay_key: str = "", timeout: int = 25) -> None:
+    def __init__(self, pexels_key: str = "", pixabay_key: str | tuple[str,...] = "", timeout: int = 25, *, db_path=None) -> None:
         self._pexels_key = pexels_key.strip()
-        self._pixabay_key = pixabay_key.strip()
+        from modules.pixabay import Pixabay
+        self.pixabay = Pixabay(pixabay_key,db_path)
+        self._pixabay_key = self.pixabay.keys
         self._timeout = timeout
         self._used_ids: set[str] = set()
         self.sources = {}
@@ -129,7 +156,7 @@ class StockClient:
         return 40*match + 30*crop + 15*min(1,scale) + 15*min(1,seconds/max(1,duration)) - min(5,max(0,scale-1))
 
     def fetch(self, primary: str, fallback: str, orientation: str, dest_mp4: Path,
-              duration: float = 0, restricted=()) -> Path | None:
+              duration: float = 0, restricted=(), *, strict=False, allowed_pages=None) -> Path | None:
         for query in dict.fromkeys((primary.strip(), fallback.strip())):
             if not query:
                 continue
@@ -139,13 +166,12 @@ class StockClient:
                 pixabay = provider == "Pixabay"
                 try:
                     if pixabay:
-                        resp = requests.get("https://pixabay.com/api/videos/",
-                            params={"key":key,"q":query[:100],"per_page":12,"safesearch":"true"},timeout=self._timeout)
+                        hits = self.pixabay.search(query, timeout=self._timeout)
                     else:
                         resp = requests.get("https://api.pexels.com/videos/search", headers={"Authorization":key},
                             params={"query":query,"orientation":orientation,"per_page":12},timeout=self._timeout)
-                    resp.raise_for_status()
-                    hits = resp.json().get("hits" if pixabay else "videos", [])
+                        resp.raise_for_status()
+                        hits = resp.json().get("videos", [])
                 except (requests.RequestException, ValueError) as exc:
                     logger.warning("%s search failed (%s)",provider,type(exc).__name__)
                     continue
@@ -154,8 +180,27 @@ class StockClient:
                     uid = ("pb_" if pixabay else "px_") + str(hit.get("id"))
                     if not hit.get("id") or uid in self._used_ids or uid in restricted:
                         continue
+                    page = hit.get("pageURL" if pixabay else "url","")
+                    if allowed_pages is not None and page not in allowed_pages:
+                        continue
                     tags = (hit.get("tags") or hit.get("url") or "").lower()
                     terms = set(re.findall("[a-z0-9]+",query.casefold())) - {"video","footage","shot","4k"}
+                    if strict:
+                        terms -= {"aerial","landscape","closeup","close","up","wide","camera","view","slow","motion","real","cinematic","hd"}
+                    if strict:
+                        from urllib.parse import urlsplit
+                        domain = "pixabay.com" if pixabay else "pexels.com"
+                        parsed = urlsplit(page)
+                        host = parsed.hostname or ""
+                        if parsed.scheme != "https" or not (host == domain or host.endswith("."+domain)):
+                            continue
+                        words = set(re.findall(r"[a-z0-9]+",tags))
+                        if not pixabay:
+                            words -= {"www","com","pexels","video","videos"}
+                        if not terms or not words.intersection(terms) or words.intersection({
+                            "animation","animated","render","rendered","cgi","cartoon","illustration",
+                            "abstract","ai","generated","3d","greenscreen","mockup","vfx"}):
+                            continue
                     if terms and tags and not terms.intersection(re.findall("[a-z0-9]+",tags)):
                         continue
                     assets = (hit.get("videos") or {}).values() if pixabay else hit.get("video_files",[])
@@ -177,8 +222,11 @@ class StockClient:
                         continue
                     try:
                         self._download(url,dest_mp4)
-                        frames = shot_print(dest_mp4,hit.get("duration")) if dest_mp4.exists() else []
-                        if dest_mp4.exists() and (not frames or repeated(frames,self.frames)):
+                        if strict:
+                            frames = screen_footage(dest_mp4,orientation)
+                        else:
+                            frames = shot_print(dest_mp4,hit.get("duration")) if dest_mp4.exists() else []
+                        if (strict or dest_mp4.exists()) and (not frames or repeated(frames,self.frames)):
                             self.rejected.add(uid)
                             continue
                         self.frames.append(frames)
@@ -256,7 +304,7 @@ class MediaEngine:
         orientation = "portrait" if is_short else "landscape"
         fps = 30
 
-        stock = StockClient(self._settings.pexels_api_key, self._settings.pixabay_api_key)
+        stock = StockClient(self._settings.pexels_api_key,self._settings.all_pixabay_keys(),db_path=self._settings.db_path)
         free_media = FreeMediaClient(
             unsplash_key=self._settings.unsplash_access_key,
             freesound_key=self._settings.freesound_api_key,
@@ -274,7 +322,7 @@ class MediaEngine:
             footage_only=self._settings.footage_only,transition=self._settings.transition,
             language=self._settings.content_language),ensure_ascii=False),encoding="utf8")
         staging.replace(pending)
-        signature = ["word-timing-v2",script.format,self._settings.content_language,self._settings.tts_voice, self._settings.use_cloned_voice,
+        signature = ["word-timing-stock-v3",script.format,self._settings.content_language,self._settings.tts_voice, self._settings.use_cloned_voice,
                      getattr(self._tts, "voice_id", "") if isinstance(self._tts, ClonedOrEdgeTTSProvider) else "",
                      self._settings.ai_visuals_mode, self._settings.footage_only]
         require_visuals = require_visuals or self._settings.footage_only
@@ -320,9 +368,11 @@ class MediaEngine:
             except Exception:
                 if not isinstance(self._tts,(ClonedOrEdgeTTSProvider,EdgeTTSProvider)):
                     raise
-                from modules.video_providers import local_voice
-                audio_path = local_voice(scene.narration,stem.with_suffix(".wav"))
-                duration = _probe_audio_duration(audio_path)
+                from modules.video_providers import ProvidersWaiting
+                raise ProvidersWaiting(120)
+            if isinstance(self._tts,(ClonedOrEdgeTTSProvider,EdgeTTSProvider)):
+                from modules.narration_quality import leveled_file
+                audio_path,duration = leveled_file(audio_path,stem)
             clip_path: Path | None = None
             img_path: Path | None = None
 
@@ -330,7 +380,7 @@ class MediaEngine:
                 clip_path = stock.fetch(
                     primary=scene.visual_query, duration=duration, restricted=restricted | reserved,
                     fallback=scene.fallback_query,
-                    orientation=orientation,
+                    orientation=orientation, strict=self._settings.footage_only,
                     dest_mp4=temp_dir / f"scene_{idx:02d}_clip.mp4",
                 )
 
@@ -374,7 +424,10 @@ class MediaEngine:
                 staging.replace(checkpoint)
 
         if require_visuals and any(not i.video_path and not i.image_path for i in scene_items):
-            raise MissingVisuals([i for i,item in enumerate(scene_items,1) if not item.video_path and not item.image_path],run_dir)
+            error = MissingVisuals([i for i,item in enumerate(scene_items,1) if not item.video_path and not item.image_path],run_dir)
+            error.stock_reset = stock.pixabay.rate_wait()
+            error.seconds = error.stock_reset or 120
+            raise error
 
         slug = re.sub(r"[^a-zA-Z0-9]+", "_", script.title.lower()).strip("_")[:40] or "video"
         raw_mp4 = temp_dir / f"{slug}_raw.mp4"
@@ -623,8 +676,9 @@ class MediaEngine:
             audio_map = "[a_out]"
             audio_args = ["-c:a", "aac", "-b:a", "192k"]
         else:
-            audio_map = "0:a"
-            audio_args = ["-c:a", "copy"]
+            filters.append("[0:a]highpass=f=65,loudnorm=I=-16:TP=-2:LRA=9,aresample=48000,aformat=sample_fmts=s16[a_out]")
+            audio_map = "[a_out]"
+            audio_args = ["-c:a", "aac", "-b:a", "192k"]
 
         staged = raw_mp4.parent / "postprocessed.mp4"
         cmd = [
@@ -649,9 +703,13 @@ class MediaEngine:
             "+faststart",
             str(staged),
         ]
-        res = encode(cmd)
+        from modules.video_providers import InterruptedRender
+        try:
+            res = encode(cmd,timeout=3600)
+        except subprocess.TimeoutExpired as exc:
+            raise InterruptedRender("Video post-processing timed out") from exc
         if res.returncode != 0 or not staged.is_file() or not staged.stat().st_size:
-            raise RuntimeError(f"Video post-processing failed. Raw video retained at {raw_mp4}. {res.stderr[-300:]}")
+            raise InterruptedRender("Video post-processing failed. Raw video retained.")
         staged.replace(final_mp4)
 
 

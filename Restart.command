@@ -19,6 +19,9 @@ def services():
 
 def check_idle():
     with sqlite3.connect("file:database/video_brain.db?mode=ro",uri=True) as db:
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='autonomous_tasks'").fetchone() and db.execute(
+                "SELECT 1 FROM autonomous_tasks WHERE worker_id!='' AND lease_expires_at>? LIMIT 1",(time.time(),)).fetchone():
+            sys.exit("A Task Hub worker is busy. Wait for the active task before restarting.")
         if db.execute("SELECT 1 FROM ops_jobs WHERE status IN ('running','publishing') LIMIT 1").fetchone():
             sys.exit("A job is running. Retry when System & Jobs is idle.")
 

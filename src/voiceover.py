@@ -203,8 +203,8 @@ class VoiceoverGenerator:
         rate_str = f"{pct:+d}%"
 
         async def _save() -> None:
-            communicate = edge_tts.Communicate(text=text, voice=self._edge_voice, rate=rate_str, boundary="WordBoundary")
-            await communicate.save(str(dest_mp3),str(dest_mp3)+".words")
+            from modules.media_connection import save_speech
+            await save_speech(text, self._edge_voice, rate_str, dest_mp3, str(dest_mp3)+".words")
 
         try:
             asyncio.get_running_loop()

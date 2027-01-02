@@ -38,7 +38,7 @@ def local_voice(text, dest):
     if not binary:
         raise ProvidersWaiting()
     language = "bn" if re.search(r"[\u0980-\u09ff]", text) else "en"
-    subprocess.run([binary,"-v",language,"-s","145","-w",str(dest),"--stdin"],
+    subprocess.run([binary,"-v",language,"-s","145","-w",dest.name,"--stdin"],cwd=dest.parent,
                    input=text,text=True,timeout=90,check=True,capture_output=True)
     event("espeak-ng", "offline voice")
     return dest

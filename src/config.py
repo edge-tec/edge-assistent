@@ -80,6 +80,7 @@ class PipelineConfig:
 
     gemini_api_key: str = field(default_factory=lambda: os.getenv("GEMINI_API_KEY", "").strip())
     stock_provider: str = field(default_factory=lambda: os.getenv("STOCK_PROVIDER", "pixabay").strip().lower())
+    pixabay_api_keys: str = field(default_factory=lambda: os.getenv("PIXABAY_API_KEYS", "").strip())
     pixabay_api_key: str = field(default_factory=lambda: os.getenv("PIXABAY_API_KEY", "").strip())
     pexels_api_key: str = field(default_factory=lambda: os.getenv("PEXELS_API_KEY", "").strip())
     gemini_model: str = field(default_factory=lambda: os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite"))
@@ -125,7 +126,7 @@ class PipelineConfig:
     def active_stock_api_key(self) -> str:
         """Return the API key for the selected stock footage provider."""
         if self.stock_provider == "pixabay":
-            return self.pixabay_api_key
+            return ",".join(filter(None,(self.pixabay_api_key,self.pixabay_api_keys)))
         return self.pexels_api_key
 
     def validate(self) -> None:
@@ -133,7 +134,7 @@ class PipelineConfig:
         missing: list[str] = []
         if not self.gemini_api_key:
             missing.append("GEMINI_API_KEY")
-        if self.stock_provider == "pixabay" and not self.pixabay_api_key:
+        if self.stock_provider == "pixabay" and not self.active_stock_api_key:
             missing.append("PIXABAY_API_KEY")
         elif self.stock_provider == "pexels" and not self.pexels_api_key:
             missing.append("PEXELS_API_KEY")
