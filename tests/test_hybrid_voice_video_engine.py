@@ -201,6 +201,13 @@ class TestHybridVoiceSubtitleVideoEngine(unittest.TestCase):
         self.assertTrue(upd["ok"])
         self.assertIn("leads digital innovation", Path(res["files"]["en_srt"]).read_text(encoding="utf-8"))
 
+        # Verify LLM subtitle translation calls ProviderFailoverManager.configured_providers + execute_with_failover cleanly
+        with patch("modules.provider_failover.ProviderFailoverManager.configured_providers", return_value=[object()]), \
+             patch("modules.provider_failover.ProviderFailoverManager.execute_with_failover", return_value={"ok": True, "text": '["Translated line one."]'}) as mock_exec:
+            translated = sub_eng._translate_via_llm(["একটি পরীক্ষামূলক লাইন।"], source_lang="bn", target_lang="en")
+            self.assertEqual(translated, ["Translated line one."])
+            mock_exec.assert_called_once()
+
     def test_06_hyperframes_composition_and_hybrid_multi_profile_render_with_partial_rerender(self) -> None:
         self.assertGreaterEqual(len(RENDER_PROFILES), 11)
         enc_info = detect_ffmpeg_encoders("cpu")

@@ -80,7 +80,7 @@ def render_voice_subtitle_render_studio(
                     }
                     for p in prov_rows
                 ],
-                use_container_width=True,
+                width="stretch",
                 hide_index=True,
             )
 
@@ -175,7 +175,7 @@ def render_voice_subtitle_render_studio(
         new_spoken = dc2.text_input("Natural Spoken Pronunciation", placeholder="e.g. টুলেট টোয়েন্টি ফোর", key="pd_spoken")
         with dc3:
             st.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
-            if st.button("➕ Save Entry", type="primary", use_container_width=True, key="pd_add"):
+            if st.button("➕ Save Entry", type="primary", width="stretch", key="pd_add"):
                 if new_term.strip() and new_spoken.strip():
                     pdict.set_entry(new_term.strip(), new_spoken.strip(), locale=d_loc)
                     st.success(f"Saved `{new_term}` → `{new_spoken}`")
@@ -206,7 +206,7 @@ def render_voice_subtitle_render_studio(
                 }
                 for b in backends
             ],
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
         )
 

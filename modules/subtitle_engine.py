@@ -648,7 +648,7 @@ class WhisperSubtitleEngine:
             from modules.provider_failover import ProviderFailoverManager
 
             mgr = ProviderFailoverManager(self.settings)
-            ready = [p for p in mgr.list_provider_status() if p.get("configured")]
+            ready = mgr.configured_providers()
             if not ready:
                 return list(lines)
             lang_name = "natural Bangladeshi Bengali (bn-BD)" if target_lang == "bn" else "clear natural English"
@@ -658,7 +658,10 @@ class WhisperSubtitleEngine:
                 f"with exactly {len(lines)} items in the same order.\n\n"
                 + json.dumps(lines, ensure_ascii=False)
             )
-            res = mgr.generate_text(prompt, system="You are a professional bilingual YouTube subtitle translator. Output valid JSON array only.")
+            res = mgr.execute_with_failover(
+                prompt=prompt,
+                system_instruction="You are a professional bilingual YouTube subtitle translator. Output valid JSON array only.",
+            )
             raw = str(res.get("text") or "").strip()
             m = re.search(r"\[.*\]", raw, re.DOTALL)
             if m:
@@ -890,8 +893,9 @@ class WhisperSubtitleEngine:
 
         data[lang_key] = [c.to_dict() for c in cues_obj]
         wt_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-        (sub_dir / f"subtitles.{lang_code}.srt").write_text(render_srt(cues_obj), encoding="utf-8")
-        (sub_dir / f"subtitles.{lang_code}.vtt").write_text(render_vtt(cues_obj), encoding="utf-8")
+        max_c = (26 if lang_code == "bn" else 28) if aspect == "9:16" else (44 if lang_code == "bn" else 46)
+        (sub_dir / f"subtitles.{lang_code}.srt").write_text(render_srt(cues_obj, max_chars=max_c), encoding="utf-8")
+        (sub_dir / f"subtitles.{lang_code}.vtt").write_text(render_vtt(cues_obj, max_chars=max_c), encoding="utf-8")
         (sub_dir / f"subtitles.{lang_code}.ass").write_text(render_ass(cues_obj, language=lang_code, aspect=aspect), encoding="utf-8")
         return {
             "ok": True,

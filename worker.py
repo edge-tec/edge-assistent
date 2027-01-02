@@ -182,8 +182,39 @@ def start_autonomous_task_pool(ops):
         eng.save_checkpoint(task["task_id"], "facebook_sync", stats)
         return {"assets": stats}
 
+    def _handle_hybrid_video(task, eng):
+        from modules.hybrid_video_engine import HybridVideoEngine
+        eng.update_task(task["task_id"], status="Rendering", current_stage="hybrid_video_production", progress_pct=10.0)
+        cfg_cur = live_settings()
+        options = json.loads(task["config_json"] or "{}")
+        scenes = options.get("scenes") or [
+            {
+                "scene_id": "scene_01",
+                "section": "Hook",
+                "heading": options.get("title") or task["instructions"][:60],
+                "on_screen_text": options.get("title") or task["instructions"][:80],
+                "narration": task["instructions"],
+                "motion_graphics": "title_card",
+            }
+        ]
+        hyb = HybridVideoEngine(cfg_cur)
+        res = hyb.produce_hybrid_video(
+            channel_name=options.get("channel_name") or "EdgeStudio",
+            project_id=options.get("project_id") or task["task_id"],
+            title=options.get("title") or task["instructions"][:120],
+            scenes=scenes,
+            locale=options.get("locale") or "bn-BD",
+            style=options.get("style") or "documentary",
+            profiles=options.get("profiles") or ["1080p_youtube"],
+            burn_subtitles=bool(options.get("burn_subtitles", True)),
+            progress_callback=lambda pct, stg: eng.update_task(task["task_id"], current_stage=stg, progress_pct=float(pct)),
+        )
+        eng.save_checkpoint(task["task_id"], "hybrid_video_complete", {"project_dir": res.get("project_dir"), "ok": res.get("ok")})
+        return {"assets": res}
+
     handlers = {
         "video_production": run_recoverable_video_task,
+        "hybrid_video": _handle_hybrid_video,
         "research": _handle_research,
         "ai_generation": _handle_ai,
         "facebook_automation": _handle_fb,
