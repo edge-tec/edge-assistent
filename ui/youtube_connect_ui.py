@@ -219,6 +219,25 @@ def render_youtube_connect_hub(
                         width="stretch",
                     )
 
+                if st.button("⚡ Test Connection (YouTube OAuth লাইভ যাচাই)", icon=":material/verified:", width="stretch", key="yt_oauth_test_conn"):
+                    with st.spinner("YouTube OAuth কানেকশন ও চ্যানেল লাইভ যাচাই করা হচ্ছে..."):
+                        try:
+                            from config.settings import live_settings
+                            from modules.integration_status import verify as _verify_integrations
+                            fresh_cfg = live_settings()
+                            live_st = _verify(fresh_cfg)
+                            st.session_state["yt_hub_live_status"] = live_st
+                            _verify_integrations(fresh_cfg, "youtube_oauth")
+                            if live_st.get("oauth_connected"):
+                                ch_title = live_st.get("channel_title") or live_st.get("oauth_channel_title") or "YouTube Channel"
+                                ch_id = live_st.get("channel_id") or fresh_cfg.youtube_channel_id or ""
+                                st.success(f"✅ YouTube OAuth কানেক্টেড ও সক্রিয়! চ্যানেল: **{ch_title}** (`{ch_id}`)")
+                            else:
+                                err_txt = live_st.get("error") or "টোকেন পাওয়া যায়নি—উপরে 'Continue with Google (YouTube OAuth)' চাপুন এবং Allow দিন।"
+                                st.error(f"❌ YouTube OAuth এখনো কানেক্ট হয়নি: {err_txt}")
+                        except Exception as exc:
+                            st.error(f"❌ কানেকশন টেস্ট ব্যর্থ: {exc}")
+
                 if st.button("Local Desktop 1-Click OAuth (শুধু লোকাল PC)", icon=":material/laptop_mac:", width="stretch", key="yt_local_oauth_btn"):
                     sec_file = Path(settings.youtube_client_secrets_file)
                     if not sec_file.is_file():
