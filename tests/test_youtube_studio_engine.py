@@ -59,10 +59,15 @@ class AutonomousYouTubeStudioTests(unittest.TestCase):
         for folder in PROJECT_FOLDERS:
             self.assertTrue((pdir / folder).is_dir(), f"Missing studio folder: {folder}")
 
-        # Verify 3 real PNG thumbnails + selected winner
+        # Verify 3 real PNG thumbnails + selected winner + 3 RGBA Motion Graphics overlays
         for tid in ("T1", "T2", "T3"):
             self.assertTrue((pdir / "10-Thumbnails" / f"thumb_{tid}.png").is_file())
         self.assertTrue((pdir / "10-Thumbnails" / "selected_thumbnail.png").is_file())
+        for mg_name in ("lower_third.png", "timeline_chart.png", "subscribe_cta.png"):
+            self.assertTrue((pdir / "07-Motion-Graphics" / mg_name).is_file())
+
+        # Verify AI video clip fallback populated 04-Footage/ with real MP4 clips
+        self.assertTrue(any((pdir / "04-Footage").glob("*.mp4")))
 
         # Verify real voiceover, real 1080p MP4, and 3 real 9:16 Shorts MP4s
         self.assertTrue(Path(rep["voiceover_file"]).is_file())

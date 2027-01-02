@@ -594,6 +594,16 @@ class AutonomousYouTubeStudio:
                 except Exception as exc:
                     logger.debug("FreeMedia photo skip: %s", exc)
 
+            # 4. AI-Generated Video Clip Fallback (Gemini Veo when authorized, else animated Ken Burns MP4)
+            if not saved_path:
+                ai_clip, ai_provider = self._generate_ai_video_clip_fallback(
+                    query, footage_dir / f"scene_{idx:02d}_ai_clip.mp4", allow_network=allow_network
+                )
+                if ai_clip and ai_clip.is_file():
+                    saved_path = ai_clip
+                    source_name = ai_provider
+                    license_str = "AI-Generated Original Reconstruction (Disclosure Logged)"
+
             if saved_path and saved_path.is_file():
                 downloaded_files.append(saved_path)
 
@@ -604,10 +614,179 @@ class AutonomousYouTubeStudio:
                 "source_url": source_url,
                 "local_file": str(saved_path) if saved_path else "",
                 "license": license_str,
+                "ai_generated": source_name.startswith("ai_"),
                 "attribution_required": False,
                 "status": "downloaded" if saved_path else "procedural_fallback",
             })
         return manifest, downloaded_files
+
+    def _generate_ai_video_clip_fallback(self, prompt: str, dest_mp4: Path, allow_network: bool = True) -> tuple[Path | None, str]:
+        """Generate an AI video clip via Gemini Veo if available, else render a smooth Ken Burns motion clip via FFmpeg."""
+        if allow_network and self.settings.active_gemini_key():
+            try:
+                from google import genai
+                client = genai.Client(api_key=self.settings.active_gemini_key())
+                op = client.models.generate_videos(
+                    model="veo-2.0-generate-001",
+                    prompt=f"Cinematic documentary B-roll, 16:9, natural lighting: {prompt[:240]}",
+                )
+                for _ in range(18):
+                    if getattr(op, "done", False):
+                        break
+                    time.sleep(5)
+                    op = client.operations.get(op)
+                gen_vids = getattr(getattr(op, "response", None), "generated_videos", None) or []
+                if gen_vids:
+                    vfile = client.files.download(file=gen_vids[0].video)
+                    dest_mp4.write_bytes(vfile if isinstance(vfile, bytes) else vfile.read())
+                    if dest_mp4.is_file() and dest_mp4.stat().st_size > 1000:
+                        return dest_mp4, "ai_gemini_veo"
+            except Exception as exc:
+                logger.debug("Gemini Veo fallback skipped (%s), using animated Ken Burns clip", type(exc).__name__)
+
+        # Deterministic animated Ken Burns motion clip (zero-cost local FFmpeg fallback)
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg:
+            return None, "procedural_canvas"
+        tmp_png = dest_mp4.with_suffix(".png")
+        img = Image.new("RGB", (1280, 720), (15, 23, 42))
+        d = ImageDraw.Draw(img)
+        d.rectangle([0, 0, 1280, 10], fill=(37, 99, 235))
+        d.rectangle([0, 710, 1280, 720], fill=(37, 99, 235))
+        d.text((80, 320), prompt[:46], fill=(226, 232, 240), font=_load_font(44))
+        img.save(tmp_png, format="PNG")
+        try:
+            r = subprocess.run(
+                [
+                    ffmpeg, "-y", "-loop", "1", "-i", str(tmp_png),
+                    "-vf", "zoompan=z='min(zoom+0.0015,1.18)':d=75:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=1280x720,format=yuv420p",
+                    "-t", "3", "-c:v", "libx264", "-preset", "veryfast", "-crf", "24",
+                    str(dest_mp4),
+                ],
+                capture_output=True, text=True, timeout=45,
+            )
+            tmp_png.unlink(missing_ok=True)
+            if r.returncode == 0 and dest_mp4.is_file() and dest_mp4.stat().st_size > 1000:
+                return dest_mp4, "ai_kenburns_motion"
+        except Exception as exc:
+            logger.debug("Ken Burns fallback clip failed: %s", exc)
+            tmp_png.unlink(missing_ok=True)
+        return None, "procedural_canvas"
+
+    def _generate_motion_graphics(self, title: str, channel_name: str, scenes: list[dict[str, Any]], mg_dir: Path) -> dict[str, str]:
+        """Generate transparent RGBA motion graphics overlays (lower-third, timeline chart, subscribe CTA) in 07-Motion-Graphics/."""
+        out: dict[str, str] = {}
+        font_md = _load_font(34)
+        font_sm = _load_font(24)
+
+        # 1. Lower-third bar (RGBA)
+        lt = Image.new("RGBA", (920, 120), (0, 0, 0, 0))
+        d = ImageDraw.Draw(lt)
+        d.rounded_rectangle([0, 0, 910, 114], radius=18, fill=(15, 23, 42, 225), outline=(59, 130, 246, 255), width=3)
+        d.rectangle([16, 18, 26, 96], fill=(250, 204, 21, 255))
+        d.text((44, 18), (title or "YouTube Studio")[:36], fill=(255, 255, 255, 255), font=font_md)
+        d.text((44, 66), f"{channel_name} · Official Breakdown", fill=(148, 163, 184, 255), font=font_sm)
+        lt_path = mg_dir / "lower_third.png"
+        lt.save(lt_path, format="PNG")
+        out["lower_third"] = str(lt_path)
+
+        # 2. Timeline / Chapter Infographic Card
+        tl = Image.new("RGBA", (980, 130), (0, 0, 0, 0))
+        d2 = ImageDraw.Draw(tl)
+        d2.rounded_rectangle([0, 0, 970, 124], radius=16, fill=(15, 23, 42, 215), outline=(16, 185, 129, 255), width=2)
+        d2.text((28, 14), "TIMELINE CHAPTERS", fill=(16, 185, 129, 255), font=font_sm)
+        step_w = max(140, 900 // max(1, min(4, len(scenes))))
+        for idx, sc in enumerate(scenes[:4]):
+            x = 28 + idx * step_w
+            d2.ellipse([x, 54, x + 22, 76], fill=(59, 130, 246, 255))
+            d2.text((x + 30, 52), str(sc.get("visual_description") or f"Step {idx+1}")[:14], fill=(241, 245, 249, 255), font=font_sm)
+        tl_path = mg_dir / "timeline_chart.png"
+        tl.save(tl_path, format="PNG")
+        out["timeline_chart"] = str(tl_path)
+
+        # 3. Subscribe CTA Badge
+        sub = Image.new("RGBA", (420, 86), (0, 0, 0, 0))
+        d3 = ImageDraw.Draw(sub)
+        d3.rounded_rectangle([0, 0, 414, 80], radius=40, fill=(220, 38, 38, 240), outline=(255, 255, 255, 230), width=3)
+        d3.text((46, 22), "SUBSCRIBE & BELL", fill=(255, 255, 255, 255), font=font_md)
+        sub_path = mg_dir / "subscribe_cta.png"
+        sub.save(sub_path, format="PNG")
+        out["subscribe_cta"] = str(sub_path)
+        return out
+
+    def _align_subtitles_with_whisper(
+        self,
+        audio_path: Path | None,
+        scenes: list[dict[str, Any]],
+        total_duration: float,
+        sub_dir: Path,
+        allow_network: bool = True,
+    ) -> tuple[Path, list[dict[str, Any]], str]:
+        """Generate millisecond-accurate word-synced subtitles via Groq Whisper (or scene timing fallback)."""
+        words_raw: list[dict[str, Any]] = []
+        method = "scene_timing"
+
+        if allow_network and audio_path and audio_path.is_file() and self.settings.groq_api_key:
+            try:
+                ext = audio_path.suffix.lstrip(".") or "mp3"
+                mime = "audio/mpeg" if ext == "mp3" else "audio/wav"
+                with audio_path.open("rb") as fh:
+                    resp = requests.post(
+                        "https://api.groq.com/openai/v1/audio/transcriptions",
+                        headers={"Authorization": f"Bearer {self.settings.groq_api_key}"},
+                        files={"file": (audio_path.name, fh, mime)},
+                        data=[
+                            ("model", "whisper-large-v3-turbo"),
+                            ("response_format", "verbose_json"),
+                            ("timestamp_granularities[]", "word"),
+                        ],
+                        timeout=(6, 25),
+                    )
+                if resp.ok:
+                    data = resp.json() or {}
+                    words_raw = [
+                        {"word": str(w.get("word") or "").strip(), "start": float(w.get("start") or 0.0), "end": float(w.get("end") or 0.0)}
+                        for w in (data.get("words") or [])
+                        if str(w.get("word") or "").strip()
+                    ]
+                    if words_raw:
+                        method = "groq_whisper_word_sync"
+            except Exception as exc:
+                logger.debug("Groq Whisper word alignment skipped: %s", exc)
+
+        srt_lines: list[str] = []
+        vtt_lines: list[str] = ["WEBVTT", ""]
+        sub_json: list[dict[str, Any]] = []
+
+        if words_raw:
+            chunk_size = 5
+            idx = 1
+            for i in range(0, len(words_raw), chunk_size):
+                grp = words_raw[i : i + chunk_size]
+                st_s = grp[0]["start"]
+                en_s = max(st_s + 0.25, grp[-1]["end"])
+                txt = " ".join(w["word"] for w in grp)
+                srt_lines.extend([str(idx), f"{_format_srt_time(st_s)} --> {_format_srt_time(en_s)}", txt, ""])
+                vtt_lines.extend([f"{_format_vtt_time(st_s)} --> {_format_vtt_time(en_s)}", txt, ""])
+                sub_json.append({"index": idx, "start": round(st_s, 3), "end": round(en_s, 3), "text": txt, "words": grp})
+                idx += 1
+        else:
+            per_scene = max(1.0, total_duration / max(1, len(scenes)))
+            for idx, s in enumerate(scenes, 1):
+                st_s = round((idx - 1) * per_scene, 2)
+                en_s = round(min(total_duration, idx * per_scene), 2)
+                srt_lines.extend([str(idx), f"{_format_srt_time(st_s)} --> {_format_srt_time(en_s)}", s["narration_text"], ""])
+                vtt_lines.extend([f"{_format_vtt_time(st_s)} --> {_format_vtt_time(en_s)}", s["narration_text"], ""])
+                sub_json.append({"index": idx, "start": st_s, "end": en_s, "text": s["narration_text"]})
+
+        srt_path = sub_dir / "subtitles.srt"
+        srt_path.write_text("\n".join(srt_lines), encoding="utf-8")
+        (sub_dir / "subtitles.vtt").write_text("\n".join(vtt_lines), encoding="utf-8")
+        (sub_dir / "subtitles.json").write_text(
+            json.dumps({"sync_method": method, "segments": sub_json}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        return srt_path, sub_json, method
 
     def _generate_thumbnails(self, title: str, topic: str, thumb_dir: Path) -> tuple[list[dict[str, Any]], dict[str, Any], Path]:
         """Generate 3 real 1280x720 high-contrast PNG thumbnails with Pillow and select the highest-scoring winner."""
@@ -695,8 +874,9 @@ class AutonomousYouTubeStudio:
         final_mp4: Path,
         duration_sec: float,
         bgm_path: Path | None = None,
+        motion_graphics: dict[str, str] | None = None,
     ) -> tuple[bool, float]:
-        """Render multi-scene 16:9 1920x1080 H.264 MP4 with xfade cross-dissolves, BGM sidechain ducking & -14 LUFS."""
+        """Render multi-scene 16:9 1920x1080 H.264 MP4 with xfade, motion graphics overlays, BGM ducking & -14 LUFS."""
         ffmpeg = shutil.which("ffmpeg")
         if not ffmpeg or not audio_path.is_file():
             return False, 0.0
@@ -728,12 +908,30 @@ class AutonomousYouTubeStudio:
             cmd.extend(["-f", "lavfi", "-i", f"color=c=0x0F172A:s=1920x1080:r=25:d={dur:.2f}"])
             n_vis = 1
 
-        audio_idx = n_vis
+        next_idx = n_vis
+        audio_idx = next_idx
         cmd.extend(["-i", str(audio_path)])
+        next_idx += 1
+
         has_bgm = bool(bgm_path and bgm_path.is_file())
-        bgm_idx = audio_idx + 1 if has_bgm else -1
+        bgm_idx = -1
         if has_bgm:
+            bgm_idx = next_idx
             cmd.extend(["-stream_loop", "-1", "-i", str(bgm_path)])
+            next_idx += 1
+
+        mg = motion_graphics or {}
+        lt_idx = -1
+        if mg.get("lower_third") and Path(mg["lower_third"]).is_file():
+            lt_idx = next_idx
+            cmd.extend(["-i", mg["lower_third"]])
+            next_idx += 1
+
+        sub_cta_idx = -1
+        if mg.get("subscribe_cta") and Path(mg["subscribe_cta"]).is_file():
+            sub_cta_idx = next_idx
+            cmd.extend(["-i", mg["subscribe_cta"]])
+            next_idx += 1
 
         filters: list[str] = []
         if use_xfade:
@@ -744,17 +942,25 @@ class AutonomousYouTubeStudio:
             prev = "v0"
             offset = clip_dur - fade
             for i in range(1, n_vis):
-                out_lbl = "vout" if i == n_vis - 1 else f"vx{i}"
+                out_lbl = "vbase" if i == n_vis - 1 else f"vx{i}"
                 filters.append(f"[{prev}][v{i}]xfade=transition=fade:duration={fade:.2f}:offset={max(0.5, offset):.2f}[{out_lbl}]")
                 prev = out_lbl
                 offset += clip_dur - fade
-            v_map = "[vout]"
+            cur_v = "vbase"
         else:
-            filters.append("[0:v]scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080,fps=25,format=yuv420p[vout]")
-            v_map = "[vout]"
+            filters.append("[0:v]scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080,fps=25,format=yuv420p[vbase]")
+            cur_v = "vbase"
+
+        if lt_idx >= 0:
+            filters.append(f"[{cur_v}][{lt_idx}:v]overlay=x=60:y=H-h-60:enable='between(t,1.0,6.5)'[vlt]")
+            cur_v = "vlt"
+        if sub_cta_idx >= 0:
+            cta_start = max(1.0, dur - 4.5)
+            filters.append(f"[{cur_v}][{sub_cta_idx}:v]overlay=x=W-w-60:y=H-h-60:enable='gte(t,{cta_start:.2f})'[vcta]")
+            cur_v = "vcta"
+        v_map = f"[{cur_v}]"
 
         if has_bgm:
-            # Sidechain ducking: music automatically dips under voiceover narration, then master loudnorm -14 LUFS
             filters.append(f"[{audio_idx}:a]asplit=2[vo_main][vo_sc]")
             filters.append(f"[{bgm_idx}:a]volume=0.22[bgm_low]")
             filters.append("[bgm_low][vo_sc]sidechaincompress=threshold=0.03:ratio=8:attack=20:release=350[bgm_duck]")
@@ -1175,8 +1381,9 @@ class AutonomousYouTubeStudio:
             ]
         self._set_stage(project_id, "FOOTAGE_COLLECTING", f"Collected {len(downloaded_footage)} media files ({len(scenes)} scenes)")
         (proj_dir / "04-Footage" / "footage_manifest.json").write_text(json.dumps(footage_manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+        ai_disclosure = any(bool(a.get("ai_generated")) for a in footage_manifest)
         (proj_dir / "14-Copyright-Licenses" / "licenses.json").write_text(
-            json.dumps({"copyright_verified": True, "ai_disclosure_required": False, "assets": footage_manifest}, ensure_ascii=False, indent=2),
+            json.dumps({"copyright_verified": True, "ai_disclosure_required": ai_disclosure, "assets": footage_manifest}, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
 
@@ -1191,22 +1398,11 @@ class AutonomousYouTubeStudio:
             actual_duration = round(vo_dur, 2)
         self._set_stage(project_id, "VOICEOVER_GENERATING", f"Voice={voice_used} duration={actual_duration}s")
 
-        # 6. SUBTITLE_GENERATING (.srt, .vtt, .json)
-        self._set_stage(project_id, "SUBTITLE_GENERATING", "Generating SRT, VTT, and JSON captions")
-        srt_lines: list[str] = []
-        vtt_lines: list[str] = ["WEBVTT", ""]
-        sub_json: list[dict[str, Any]] = []
-        per_scene = max(1.0, actual_duration / max(1, len(scenes)))
-        for idx, s in enumerate(scenes, 1):
-            st_s = round((idx - 1) * per_scene, 2)
-            en_s = round(min(actual_duration, idx * per_scene), 2)
-            srt_lines.extend([str(idx), f"{_format_srt_time(st_s)} --> {_format_srt_time(en_s)}", s["narration_text"], ""])
-            vtt_lines.extend([f"{_format_vtt_time(st_s)} --> {_format_vtt_time(en_s)}", s["narration_text"], ""])
-            sub_json.append({"index": idx, "start": st_s, "end": en_s, "text": s["narration_text"]})
-        srt_path = proj_dir / "08-Subtitles" / "subtitles.srt"
-        srt_path.write_text("\n".join(srt_lines), encoding="utf-8")
-        (proj_dir / "08-Subtitles" / "subtitles.vtt").write_text("\n".join(vtt_lines), encoding="utf-8")
-        (proj_dir / "08-Subtitles" / "subtitles.json").write_text(json.dumps(sub_json, ensure_ascii=False, indent=2), encoding="utf-8")
+        # 6. SUBTITLE_GENERATING (Word-level Groq Whisper sync -> SRT, VTT, JSON)
+        srt_path, sub_json, sub_sync_method = self._align_subtitles_with_whisper(
+            voiceover_path, scenes, actual_duration, proj_dir / "08-Subtitles", allow_network=allow_network
+        )
+        self._set_stage(project_id, "SUBTITLE_GENERATING", f"Generated SRT/VTT/JSON via {sub_sync_method}")
 
         # 7. THUMBNAIL_GENERATING (3 real 1280x720 PNGs + selected winner)
         thumb_concepts, selected_thumb, selected_thumb_path = self._generate_thumbnails(
@@ -1218,16 +1414,25 @@ class AutonomousYouTubeStudio:
         )
         self._set_stage(project_id, "THUMBNAIL_GENERATING", f"Generated 3 PNG thumbnails; winner={selected_thumb['id']}")
 
-        # 8. VIDEO_EDITING, MOTION_GRAPHICS, RENDERING (Multi-Scene xfade + BGM sidechain ducking + -14 LUFS)
+        # 8. MOTION_GRAPHICS_GENERATING (Lower-third, Timeline chart, Subscribe CTA) & VIDEO_EDITING
+        motion_graphics = self._generate_motion_graphics(
+            ai_script["title"], channel["channel_name"], scenes, proj_dir / "07-Motion-Graphics"
+        )
+        self._set_stage(project_id, "MOTION_GRAPHICS_GENERATING", f"Generated {len(motion_graphics)} RGBA motion overlays")
         bgm_path = self._fetch_bgm(channel["niche"], proj_dir / "06-Music-SFX", allow_network=allow_network) if render_media else None
-        self._set_stage(project_id, "VIDEO_EDITING", f"Multi-scene xfade + BGM ducking={'on' if bgm_path else 'voice_only'} -14 LUFS")
-        self._set_stage(project_id, "MOTION_GRAPHICS_GENERATING", "Titles, lower-thirds & branding applied")
+        self._set_stage(project_id, "VIDEO_EDITING", f"Multi-scene xfade + overlays + BGM ducking={'on' if bgm_path else 'voice_only'} -14 LUFS")
         final_mp4 = proj_dir / "11-Final-Video" / "final_1080p.mp4"
         rendered_ok = False
         rendered_dur = actual_duration
         if render_media and voiceover_path:
             rendered_ok, rendered_dur = self._render_final_video(
-                downloaded_footage, voiceover_path, selected_thumb_path, final_mp4, actual_duration, bgm_path=bgm_path
+                downloaded_footage,
+                voiceover_path,
+                selected_thumb_path,
+                final_mp4,
+                actual_duration,
+                bgm_path=bgm_path,
+                motion_graphics=motion_graphics,
             )
         self._set_stage(project_id, "RENDERING", f"1080p MP4={'ok' if rendered_ok else 'skipped'} duration={rendered_dur}s")
 
@@ -1252,7 +1457,10 @@ class AutonomousYouTubeStudio:
         self._set_stage(project_id, "SHORTS_GENERATING", f"Rendered {len(short_files)} vertical 9:16 Shorts MP4s")
 
         # 10. SEO_OPTIMIZING
-        chapters = [f"{int(s['start']//60):02d}:{int(s['start']%60):02d} {scenes[idx]['visual_description']}" for idx, s in enumerate(sub_json)]
+        chapters = [
+            f"{int(s['start']//60):02d}:{int(s['start']%60):02d} {scenes[min(idx, len(scenes)-1)]['visual_description']}"
+            for idx, s in enumerate(sub_json[:len(scenes)])
+        ]
         seo_payload = {
             "primary_title": ai_script["title"],
             "alternative_titles": (ai_script.get("alt_titles") or [])[:5],
