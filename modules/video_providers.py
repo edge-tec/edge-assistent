@@ -32,15 +32,23 @@ def event(provider, outcome):
 
 
 def local_voice(text, dest):
+    """Robotic espeak-ng is permanently disabled in production. Use HumanVoiceEngine neural providers."""
+    import os
     import shutil
     import subprocess
+    if os.getenv("EDGE_ALLOW_OFFLINE_TEST_ESPEAK", "").strip() != "1":
+        from modules.voice_engine import VoiceStageBlockedError
+        raise VoiceStageBlockedError(
+            "Robotic espeak-ng voice generation is permanently disabled in production. "
+            "Configure a verified neural voice provider (Azure Neural, ElevenLabs, OpenAI TTS, Gemini TTS, or Edge Neural)."
+        )
     binary = shutil.which("espeak-ng")
     if not binary:
         raise ProvidersWaiting()
     language = "bn" if re.search(r"[\u0980-\u09ff]", text) else "en"
     subprocess.run([binary,"-v",language,"-s","145","-w",dest.name,"--stdin"],cwd=dest.parent,
                    input=text,text=True,timeout=90,check=True,capture_output=True)
-    event("espeak-ng", "offline voice")
+    event("espeak-ng", "offline test voice")
     return dest
 
 

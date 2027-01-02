@@ -257,6 +257,6 @@ class FacebookManualApprovalGateway:
             else:
                 rows = conn.execute(
                     "SELECT * FROM fb_video_approvals ORDER BY created_at DESC LIMIT ?",
-                    (max(1, min(200, int(limit)))),
+                    (max(1, min(200, int(limit))),),
                 ).fetchall()
             return [dict(r) for r in rows]

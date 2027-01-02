@@ -200,8 +200,8 @@ DEFAULT_VOICES_BY_LOCALE: dict[str, dict[str, str]] = {
         "google_cloud_tts": "bn-IN-Wavenet-A",
     },
     "en-US": {
-        "edge_tts": "en-US-AndrewMultilingualNeural",
-        "edge_tts_female": "en-US-AvaMultilingualNeural",
+        "edge_tts": "en-US-AndrewNeural",
+        "edge_tts_female": "en-US-AvaNeural",
         "azure_tts": "en-US-AndrewMultilingualNeural",
         "gemini_tts": "Charon",
         "openai_tts": "onyx",
@@ -584,13 +584,16 @@ class ScriptSpeechOptimizer:
         if is_bn:
             def _bn_taka(m: re.Match[str]) -> str:
                 num = int(m.group(1).translate(_BN_DIGITS).replace(",", ""))
+                suffix = (m.group(2) or "").strip()
+                if suffix:
+                    return f"{int_to_bangla_words(num)} {suffix}"
                 return f"{int_to_bangla_words(num)} টাকা"
 
             def _bn_usd(m: re.Match[str]) -> str:
                 num = int(m.group(1).translate(_BN_DIGITS).replace(",", ""))
                 return f"{int_to_bangla_words(num)} মার্কিন ডলার"
 
-            new_spoken = re.sub(r"৳\s*([0-9০-৯][0-9০-৯,]*)", _bn_taka, spoken)
+            new_spoken = re.sub(r"৳\s*([0-9০-৯][0-9০-৯,]*)(\s*(?:কোটি|লক্ষ|হাজার|শত)\s*টাকা)?", _bn_taka, spoken)
             new_spoken = re.sub(r"\$\s*([0-9০-৯][0-9০-৯,]*)", _bn_usd, new_spoken)
             if new_spoken != spoken:
                 notes.append("expanded_bn_currency")
@@ -1815,38 +1818,51 @@ class HumanVoiceEngine:
         out.write_bytes(resp.content)
         return out
 
-    def _synth_edge(self, text: str, dest_stem: Path, voice: str, direction: VoiceDirection) -> tuple[Path, Path]:
+    def _synth_edge(self, text: str, dest_stem: Path, voice: str, direction: VoiceDirection) -> tuple[Path, Path | None]:
         import edge_tts
 
         rate_pct = int(round((direction.speaking_speed - 1.0) * 100))
         rate_str = f"{rate_pct:+d}%"
-        pitch_str = direction.pitch_hz or "+0Hz"
         out_mp3 = dest_stem.with_suffix(".mp3")
         marks_path = Path(str(out_mp3) + ".words")
 
-        async def _run() -> None:
-            comm = edge_tts.Communicate(text=text, voice=voice, rate=rate_str, pitch=pitch_str)
-            marks: list[str] = []
-            with out_mp3.open("wb") as fh:
-                async for chunk in comm.stream():
-                    ctype = chunk.get("type")
-                    if ctype == "audio":
-                        fh.write(chunk["data"])
-                    elif ctype == "WordBoundary":
-                        marks.append(json.dumps(chunk, ensure_ascii=False))
-            if marks:
-                marks_path.write_text("\n".join(marks) + "\n", encoding="utf-8")
+        # Edge TTS WebSocket rejects non-zero pitch on several neural voices (close 1006); keep pitch="+0Hz"
+        # and try standard non-Multilingual fallback voice name if a MultilingualNeural voice closes with 1006.
+        candidates = [voice]
+        if "MultilingualNeural" in voice:
+            candidates.append(voice.replace("MultilingualNeural", "Neural"))
+        if voice.startswith("en-US-") and "en-US-GuyNeural" not in candidates:
+            candidates.append("en-US-GuyNeural")
 
-        try:
-            asyncio.get_running_loop()
-            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-                pool.submit(lambda: asyncio.run(_run())).result(timeout=60)
-        except RuntimeError:
-            asyncio.run(_run())
+        last_err: Exception | None = None
+        for cand_voice in candidates:
+            async def _run(v: str = cand_voice) -> None:
+                comm = edge_tts.Communicate(text=text, voice=v, rate=rate_str)
+                marks: list[str] = []
+                with out_mp3.open("wb") as fh:
+                    async for chunk in comm.stream():
+                        ctype = chunk.get("type")
+                        if ctype == "audio":
+                            fh.write(chunk["data"])
+                        elif ctype == "WordBoundary":
+                            marks.append(json.dumps(chunk, ensure_ascii=False))
+                if marks:
+                    marks_path.write_text("\n".join(marks) + "\n", encoding="utf-8")
 
-        if not out_mp3.is_file() or out_mp3.stat().st_size < 128:
-            raise RuntimeError(f"Edge Neural TTS failed writing {out_mp3}")
-        return out_mp3, marks_path if marks_path.is_file() else None
+            try:
+                try:
+                    asyncio.get_running_loop()
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                        pool.submit(lambda: asyncio.run(_run())).result(timeout=60)
+                except RuntimeError:
+                    asyncio.run(_run())
+                if out_mp3.is_file() and out_mp3.stat().st_size >= 128:
+                    return out_mp3, marks_path if marks_path.is_file() else None
+            except Exception as exc:
+                last_err = exc
+                logger.warning("Edge TTS voice %s failed (%s); trying next Edge candidate.", cand_voice, exc)
+
+        raise RuntimeError(f"Edge Neural TTS failed writing {out_mp3}: {last_err}")
 
     def _synth_kokoro(self, text: str, dest_stem: Path, voice: str, direction: VoiceDirection) -> Path:
         url = f"{self.settings.kokoro_tts_url}/v1/audio/speech"

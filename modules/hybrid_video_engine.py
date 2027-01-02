@@ -272,9 +272,11 @@ class HyperFramesComposer:
             (scenes_meta_dir / f"{sid}.json").write_text(json.dumps(scene_record, ensure_ascii=False, indent=2), encoding="utf-8")
             manifest_scenes.append(scene_record)
 
+            safe_id = re.sub(r"[^a-zA-Z0-9_-]", "_", sid)
             root_clips_html.append(
-                f'  <div id="host_{html.escape(sid)}" class="clip" data-track-index="0" '
-                f'data-track-kind="graphics" data-start="{cursor:.3f}" data-duration="{dur:.3f}" '
+                f'  <div id="host_{html.escape(safe_id)}" class="clip" data-track-index="0" '
+                f'data-track-kind="graphics" data-composition-id="{html.escape(safe_id)}" '
+                f'data-start="{cursor:.3f}" data-duration="{dur:.3f}" '
                 f'data-composition-src="{html.escape(comp_rel)}" '
                 f'style="position:absolute;inset:0;z-index:{idx + 1};"></div>'
             )
@@ -306,7 +308,7 @@ class HyperFramesComposer:
       height: {height}px;
       overflow: hidden;
       background: var(--brand-primary);
-      font-family: "Noto Sans Bengali", "Hind Siliguri", "Inter", system-ui, sans-serif;
+      font-family: "Inter", system-ui, sans-serif;
     }}
     #root {{
       position: relative;
@@ -413,7 +415,7 @@ class HyperFramesComposer:
       overflow: hidden;
       background: linear-gradient(135deg, {brand_primary} 0%, #10203d 55%, #0a1428 100%);
       color: #F8FAFC;
-      font-family: "Noto Sans Bengali", "Hind Siliguri", "Inter", system-ui, sans-serif;
+      font-family: "Inter", system-ui, sans-serif;
     }}
     .accent-glow {{
       position: absolute;
