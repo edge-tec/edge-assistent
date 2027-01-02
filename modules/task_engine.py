@@ -14,17 +14,20 @@ import time
 import uuid
 from contextlib import contextmanager
 from datetime import datetime
+from graphlib import TopologicalSorter
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
 import requests
 
 from config.settings import Settings
+from modules.api_quota import BudgetExceeded, BudgetUnavailable
 from modules.provider_failover import AllProvidersUnavailableError, ProviderFailoverManager
 
 logger = logging.getLogger("modules.task_engine")
 
 TASK_STATUSES: tuple[str, ...] = (
+    # Legacy Title-Case statuses (backward-compatible)
     "Queued",
     "Running",
     "Processing",
@@ -34,11 +37,62 @@ TASK_STATUSES: tuple[str, ...] = (
     "Recovering",
     "Waiting for Resources",
     "Waiting for Credits",
+    "Waiting for Provider",
     "Paused",
     "Validating",
     "Completed",
     "Cancelled",
+    # Canonical 15 lifecycle statuses
+    "CREATED",
+    "PENDING",
+    "SCHEDULED",
+    "QUEUED",
+    "RUNNING",
+    "PAUSED",
+    "WAITING_FOR_DEPENDENCY",
+    "WAITING_FOR_RESOURCE",
+    "RETRYING",
+    "RECOVERING",
+    "BLOCKED",
+    "COMPLETED",
+    "FAILED",
+    "CANCELLED",
+    "ARCHIVED",
 )
+
+YOUTUBE_23_SUBTASKS: tuple[str, ...] = (
+    "01. Niche Research",
+    "02. Topic Research",
+    "03. Competitor Analysis",
+    "04. Topic Selection",
+    "05. Script Generation",
+    "06. Fact-Checking",
+    "07. Storyboard Generation",
+    "08. Footage Research",
+    "09. Footage Download",
+    "10. Voice-over Generation",
+    "11. Video Editing",
+    "12. Motion Graphics",
+    "13. Audio Engineering",
+    "14. Subtitle Generation",
+    "15. Thumbnail Generation",
+    "16. Shorts Generation",
+    "17. Video Rendering",
+    "18. SEO Metadata Generation",
+    "19. Quality Assurance",
+    "20. YouTube Upload",
+    "21. Scheduled Publishing",
+    "22. Publishing Verification",
+    "23. Analytics Monitoring",
+)
+
+_SECRET_REDACT_RE = __import__("re").compile(
+    r"(AIza[0-9A-Za-z_-]{20,}|sk-[0-9A-Za-z_-]{16,}|gsk_[0-9A-Za-z_-]{16,}|EAA[0-9A-Za-z]{20,}|GOCSPX-[0-9A-Za-z_-]{10,})"
+)
+
+
+def redact_secrets(text: str) -> str:
+    return _SECRET_REDACT_RE.sub("[REDACTED]", str(text or ""))
 
 QUEUE_NAMES: tuple[str, ...] = ("research", "ai_generation", "rendering", "publishing", "general")
 
@@ -47,6 +101,10 @@ _DB_LOCK = threading.RLock()
 
 class TaskCancelledError(RuntimeError):
     """Raised immediately when an explicit owner cancellation or emergency stop is detected."""
+
+
+class ReviewRequired(RuntimeError):
+    """Owner action needed before execution can continue."""
 
 
 class InsufficientResourcesError(RuntimeError):
@@ -144,6 +202,7 @@ class PersistentTaskEngine:
         self.backup_path = self.db_path.parent / "task_state_backup.json"
         self.resources = resource_monitor or SystemResourceMonitor(self.db_path.parent)
         self.failover = failover_manager or ProviderFailoverManager(self.settings)
+        self._local = threading.local()
         self.initialize()
 
     @contextmanager
@@ -250,6 +309,10 @@ class PersistentTaskEngine:
                     disk_free_gb REAL NOT NULL DEFAULT 0.0,
                     last_beat_at REAL NOT NULL DEFAULT 0.0
                 );
+                CREATE TABLE IF NOT EXISTS task_workflows (
+                    request_key TEXT PRIMARY KEY, fingerprint TEXT NOT NULL,
+                    nodes_json TEXT NOT NULL, created_at REAL NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS emergency_control (
                     id INTEGER PRIMARY KEY CHECK(id = 1),
                     emergency_stop INTEGER NOT NULL DEFAULT 0,
@@ -257,8 +320,61 @@ class PersistentTaskEngine:
                     updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
                 );
                 INSERT OR IGNORE INTO emergency_control(id, emergency_stop) VALUES(1, 0);
+                CREATE TABLE IF NOT EXISTS audit_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    action TEXT NOT NULL,
+                    source TEXT NOT NULL DEFAULT 'system',
+                    task_id TEXT NOT NULL DEFAULT '',
+                    resource TEXT NOT NULL DEFAULT '',
+                    result TEXT NOT NULL DEFAULT 'ok',
+                    details TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+                );
                 """
             )
+            # Non-destructive additive migrations for universal task metadata fields
+            existing_cols = {r[1] for r in conn.execute("PRAGMA table_info(autonomous_tasks)").fetchall()}
+            migrations = [
+                ("parent_task_id", "TEXT NOT NULL DEFAULT ''"),
+                ("project_id", "TEXT NOT NULL DEFAULT ''"),
+                ("task_name", "TEXT NOT NULL DEFAULT ''"),
+                ("task_description", "TEXT NOT NULL DEFAULT ''"),
+                ("category", "TEXT NOT NULL DEFAULT 'general'"),
+                ("assigned_agent", "TEXT NOT NULL DEFAULT 'Edge Assistant'"),
+                ("assigned_model", "TEXT NOT NULL DEFAULT ''"),
+                ("input_json", "TEXT NOT NULL DEFAULT '{}'"),
+                ("output_json", "TEXT NOT NULL DEFAULT '{}'"),
+                ("remaining_steps_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("scheduled_for", "TEXT NOT NULL DEFAULT ''"),
+                ("started_at", "TEXT NOT NULL DEFAULT ''"),
+                ("actual_duration_sec", "REAL NOT NULL DEFAULT 0.0"),
+                ("output_dir", "TEXT NOT NULL DEFAULT ''"),
+                ("api_usage_json", "TEXT NOT NULL DEFAULT '{}'"),
+                ("production_cost_usd", "REAL NOT NULL DEFAULT 0.0"),
+                ("error_history_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("retry_history_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("modification_history_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("archived", "INTEGER NOT NULL DEFAULT 0"),
+            ]
+            for col_name, col_def in migrations:
+                if col_name not in existing_cols:
+                    conn.execute(f"ALTER TABLE autonomous_tasks ADD COLUMN {col_name} {col_def}")
+
+            conn.execute("BEGIN IMMEDIATE")
+            if "generation" not in {r[1] for r in conn.execute("PRAGMA table_info(autonomous_tasks)")}:
+                conn.execute("ALTER TABLE autonomous_tasks ADD COLUMN generation INTEGER NOT NULL DEFAULT 0")
+            conn.execute("CREATE INDEX IF NOT EXISTS task_ready ON autonomous_tasks(queue_name,status,next_retry_at)")
+
+    def _guard(self, conn, task_id):
+        claim = getattr(self._local, "claim", None)
+        if claim is None:
+            return
+        conn.execute("BEGIN IMMEDIATE")
+        if task_id != claim[0] or not conn.execute("""
+                SELECT 1 FROM autonomous_tasks WHERE task_id=? AND generation=? AND worker_id=?
+                AND lease_expires_at>? AND (SELECT emergency_stop FROM emergency_control WHERE id=1)=0
+                """, (*claim, time.time())).fetchone():
+            raise TaskCancelledError("Worker no longer owns this task")
 
     # ------------------------------------------------------------------
     # Emergency Stop & Owner Controls
@@ -293,39 +409,81 @@ class PersistentTaskEngine:
         idempotency_key: str = "",
     ) -> dict[str, Any]:
         """Persist a new task atomically before execution; prevents duplicate task execution via idempotency_key."""
+        if task_type == "facebook_automation":
+            config = dict(config or {}, dry_at_accept=bool(self.settings.dry_run), page_at_accept=self.settings.fb_page_id)
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            return self._insert_task(conn,task_type,instructions,queue_name,config,priority,dependencies,idempotency_key)
+
+    @staticmethod
+    def _insert_task(conn,task_type,instructions,queue_name,config,priority,dependencies,idempotency_key):
         qname = queue_name if queue_name in QUEUE_NAMES else "general"
         prio = max(1, min(100, int(priority)))
         cfg_json = json.dumps(config or {}, ensure_ascii=False, sort_keys=True)
         deps_json = json.dumps(dependencies or [], ensure_ascii=False)
         idem = (idempotency_key or "").strip() or None
 
+        if idem:
+            existing = conn.execute("SELECT * FROM autonomous_tasks WHERE idempotency_key = ?", (idem,)).fetchone()
+            if existing:
+                res = dict(existing)
+                res["deduplicated"] = True
+                return res
+
+        if not instructions.strip():
+            raise ValueError("Instructions required")
+        for dep in dependencies or []:
+            if not conn.execute("SELECT 1 FROM autonomous_tasks WHERE task_id=?", (dep,)).fetchone():
+                raise ValueError("Unknown dependency")
+        task_id = f"TSK-{datetime.now().strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6].upper()}"
+        conn.execute(
+            """
+            INSERT INTO autonomous_tasks (
+                task_id, idempotency_key, queue_name, task_type, instructions,
+                config_json, priority, status, current_stage, dependencies_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'Queued', 'queued', ?)
+            """,
+            (task_id, idem, qname, task_type, instructions, cfg_json, prio, deps_json),
+        )
+        conn.execute(
+            "INSERT INTO task_logs (task_id, level, stage, message) VALUES (?, 'INFO', 'queued', ?)",
+            (task_id, f"Task accepted into '{qname}' queue (priority={prio})"),
+        )
+        row = conn.execute("SELECT * FROM autonomous_tasks WHERE task_id = ?", (task_id,)).fetchone()
+        res = dict(row)
+        res["deduplicated"] = False
+        return res
+
+    def submit_workflow(self, request_key, nodes):
+        """Persist a complete DAG in one transaction. Dependencies refer to local node names."""
+        routes = {"research":"research","ai_generation":"ai_generation","video_production":"rendering"}
+        if not request_key.strip() or not 1 <= len(nodes) <= 100:
+            raise ValueError("Provide a workflow key and 1 to 100 steps")
+        graph = {}
+        for name,node in nodes.items():
+            deps = node.get("dependencies",[])
+            if not name.strip() or node["task_type"] not in routes or any(d not in nodes for d in deps):
+                raise ValueError("Invalid workflow step or dependency")
+            graph[name] = deps
+        order = list(TopologicalSorter(graph).static_order())
+        fingerprint = hashlib.sha256(json.dumps(nodes,sort_keys=True).encode()).hexdigest()
         with self.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            if idem:
-                existing = conn.execute("SELECT * FROM autonomous_tasks WHERE idempotency_key = ?", (idem,)).fetchone()
-                if existing:
-                    res = dict(existing)
-                    res["deduplicated"] = True
-                    return res
-
-            task_id = f"TSK-{datetime.now().strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6].upper()}"
-            conn.execute(
-                """
-                INSERT INTO autonomous_tasks (
-                    task_id, idempotency_key, queue_name, task_type, instructions,
-                    config_json, priority, status, current_stage, dependencies_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'Queued', 'queued', ?)
-                """,
-                (task_id, idem, qname, task_type, instructions, cfg_json, prio, deps_json),
-            )
-            conn.execute(
-                "INSERT INTO task_logs (task_id, level, stage, message) VALUES (?, 'INFO', 'queued', ?)",
-                (task_id, f"Task accepted into '{qname}' queue (priority={prio})"),
-            )
-            row = conn.execute("SELECT * FROM autonomous_tasks WHERE task_id = ?", (task_id,)).fetchone()
-            res = dict(row)
-            res["deduplicated"] = False
-            return res
+            prior = conn.execute("SELECT * FROM task_workflows WHERE request_key=?", (request_key,)).fetchone()
+            if prior:
+                if prior["fingerprint"] != fingerprint:
+                    raise ValueError("Workflow key already used with a different plan")
+                return json.loads(prior["nodes_json"])
+            ids = {}
+            for name in order:
+                node = nodes[name]
+                kind = node["task_type"]
+                task = self._insert_task(conn,kind,node["instructions"],routes[kind],{},
+                                         node.get("priority",50),[ids[d] for d in graph[name]],"")
+                ids[name] = task["task_id"]
+            conn.execute("INSERT INTO task_workflows VALUES (?,?,?,?)",
+                         (request_key,fingerprint,json.dumps(ids),time.time()))
+            return ids
 
     def get_task(self, task_id: str) -> dict[str, Any] | None:
         with self.connect() as conn:
@@ -373,6 +531,8 @@ class PersistentTaskEngine:
                 raise ValueError(f"Invalid task status: {status}")
             sets.append("status = ?")
             params.append(status)
+            if status not in ("Running","Processing","Rendering","Switching API","Validating"):
+                sets.extend(["worker_id = ''", "lease_expires_at = 0"])
             if status == "Completed":
                 sets.append("completed_at = datetime('now', 'localtime')")
                 sets.append("progress_pct = 100.0")
@@ -409,6 +569,7 @@ class PersistentTaskEngine:
 
         params.append(task_id)
         with self.connect() as conn:
+            self._guard(conn, task_id)
             conn.execute(f"UPDATE autonomous_tasks SET {', '.join(sets)} WHERE task_id = ?", params)
 
     def log(self, task_id: str, message: str, *, level: str = "INFO", stage: str = "") -> None:
@@ -432,6 +593,7 @@ class PersistentTaskEngine:
     # ------------------------------------------------------------------
     def save_checkpoint(self, task_id: str, stage_name: str, payload: dict[str, Any], artifact_path: str = "") -> None:
         with self.connect() as conn:
+            self._guard(conn, task_id)
             conn.execute(
                 """
                 INSERT INTO task_checkpoints (task_id, stage_name, payload_json, artifact_path, verified)
@@ -476,10 +638,184 @@ class PersistentTaskEngine:
         if self.get_emergency_stop()["active"]:
             raise TaskCancelledError("Emergency stop is active.")
         t = self.get_task(task_id)
+        claim = getattr(self._local, "claim", None)
+        if claim and (not t or (task_id,t["generation"],t["worker_id"]) != claim or t["lease_expires_at"] <= time.time()):
+            raise TaskCancelledError("Lease revoked")
         if not t or t["status"] == "Cancelled":
             raise TaskCancelledError(f"Task {task_id} was cancelled by owner.")
         if t["status"] == "Paused":
             raise TaskCancelledError(f"Task {task_id} was paused by owner.")
+
+    # ------------------------------------------------------------------
+    # Persistent Audit Logs (Secret-Redacted) & Advanced Task Management
+    # ------------------------------------------------------------------
+    def record_audit(
+        self,
+        action: str,
+        *,
+        source: str = "system",
+        task_id: str = "",
+        resource: str = "",
+        result: str = "ok",
+        details: str = "",
+    ) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                "INSERT INTO audit_logs (action, source, task_id, resource, result, details) VALUES (?, ?, ?, ?, ?, ?)",
+                (action, source, task_id, resource[:200], result[:80], redact_secrets(details)[:500]),
+            )
+
+    def list_audit_logs(self, limit: int = 100, action: str = "") -> list[dict[str, Any]]:
+        where = "WHERE action = ?" if action else ""
+        params: list[Any] = [action, int(limit)] if action else [int(limit)]
+        with self.connect() as conn:
+            return [dict(r) for r in conn.execute(f"SELECT * FROM audit_logs {where} ORDER BY id DESC LIMIT ?", params).fetchall()]
+
+    def create_subtasks(self, parent_task_id: str, subtask_names: list[str] | tuple[str, ...] = YOUTUBE_23_SUBTASKS) -> list[dict[str, Any]]:
+        """Divide a complex parent task into structured persistent subtasks linked by parent_task_id."""
+        parent = self.get_task(parent_task_id)
+        if not parent:
+            raise ValueError(f"Parent task not found: {parent_task_id}")
+        created: list[dict[str, Any]] = []
+        prev_id = ""
+        for idx, name in enumerate(subtask_names, 1):
+            deps = [prev_id] if prev_id else []
+            sub = self.create_task(
+                task_type="subtask",
+                instructions=name,
+                queue_name=parent["queue_name"],
+                priority=int(parent["priority"]),
+                dependencies=deps,
+                idempotency_key=f"sub:{parent_task_id}:{idx}",
+            )
+            with self.connect() as conn:
+                conn.execute(
+                    "UPDATE autonomous_tasks SET parent_task_id=?, project_id=?, task_name=?, category=? WHERE task_id=?",
+                    (parent_task_id, parent.get("project_id") or parent_task_id, name, parent.get("category") or "subtask", sub["task_id"]),
+                )
+            prev_id = sub["task_id"]
+            created.append(self.get_task(sub["task_id"]) or sub)
+        self.record_audit("subtasks_created", task_id=parent_task_id, details=f"Created {len(created)} structured subtasks")
+        return created
+
+    def get_subtask_tree(self, parent_task_id: str) -> dict[str, Any]:
+        """Return all child subtasks and calculate overall parent progress strictly from actual completed subtasks."""
+        with self.connect() as conn:
+            rows = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM autonomous_tasks WHERE parent_task_id = ? ORDER BY created_at ASC, task_id ASC",
+                    (parent_task_id,),
+                ).fetchall()
+            ]
+        total = len(rows)
+        done = sum(1 for r in rows if r["status"] in ("Completed", "COMPLETED"))
+        pct = round((done / total) * 100.0, 1) if total else 0.0
+        return {"parent_task_id": parent_task_id, "total_subtasks": total, "completed_subtasks": done, "progress_pct": pct, "subtasks": rows}
+
+    def edit_task(
+        self,
+        task_id: str,
+        updates: dict[str, Any],
+        *,
+        source: str = "owner",
+    ) -> dict[str, Any]:
+        """
+        State-aware task editing:
+        - Pending/Queued/Scheduled/Paused: apply immediately + record modification history.
+        - Running/Processing/Rendering: save safe modifications for next checkpoint without corrupting active stage.
+        - Completed: preserve original result untouched and create a new versioned revision task!
+        """
+        t = self.get_task(task_id)
+        if not t:
+            raise ValueError(f"Task not found: {task_id}")
+
+        if t["status"] in ("Completed", "COMPLETED"):
+            new_cfg = json.loads(t.get("config_json") or "{}")
+            new_cfg.update(updates.get("config") or {})
+            new_cfg["revised_from_task_id"] = task_id
+            rev = self.create_task(
+                task_type=t["task_type"],
+                instructions=str(updates.get("instructions") or t["instructions"]),
+                queue_name=t["queue_name"],
+                config=new_cfg,
+                priority=int(updates.get("priority") or t["priority"]),
+            )
+            with self.connect() as conn:
+                conn.execute(
+                    "UPDATE autonomous_tasks SET parent_task_id=?, task_name=?, assigned_agent=?, assigned_model=?, output_dir=? WHERE task_id=?",
+                    (
+                        task_id,
+                        str(updates.get("task_name") or f"{t.get('task_name') or t['task_type']} (Revision)"),
+                        str(updates.get("assigned_agent") or t.get("assigned_agent") or "Edge Assistant"),
+                        str(updates.get("assigned_model") or t.get("assigned_model") or ""),
+                        str(updates.get("output_dir") or t.get("output_dir") or ""),
+                        rev["task_id"],
+                    ),
+                )
+            self.record_audit("task_revision_created", source=source, task_id=rev["task_id"], resource=task_id, details=f"Preserved completed {task_id}; created revision {rev['task_id']}")
+            return {"mode": "new_revision", "original_task_id": task_id, "task": self.get_task(rev["task_id"])}
+
+        allowed_cols = {
+            "task_name", "task_description", "instructions", "priority",
+            "assigned_agent", "assigned_model", "scheduled_for", "output_dir", "category",
+        }
+        mod_hist = json.loads(t.get("modification_history_json") or "[]")
+        mod_hist.append({
+            "at": datetime.now().isoformat(),
+            "source": source,
+            "status_at_edit": t["status"],
+            "fields": sorted(updates.keys()),
+        })
+        sets = ["modification_history_json = ?", "updated_at = datetime('now', 'localtime')"]
+        params: list[Any] = [json.dumps(mod_hist, ensure_ascii=False)]
+        for k, v in updates.items():
+            if k in allowed_cols:
+                sets.append(f"{k} = ?")
+                params.append(int(v) if k == "priority" else str(v))
+            elif k == "config" and isinstance(v, dict):
+                merged = json.loads(t.get("config_json") or "{}")
+                merged.update(v)
+                sets.append("config_json = ?")
+                params.append(json.dumps(merged, ensure_ascii=False))
+        params.append(task_id)
+        with self.connect() as conn:
+            conn.execute(f"UPDATE autonomous_tasks SET {', '.join(sets)} WHERE task_id = ?", params)
+        self.log(task_id, f"Task edited ({', '.join(sorted(updates.keys()))}) while {t['status']}", stage=t["current_stage"])
+        self.record_audit("task_modified", source=source, task_id=task_id, details=f"Edited fields: {', '.join(sorted(updates.keys()))}")
+        return {"mode": "applied_at_checkpoint" if t["status"] in ("Running", "Processing", "Rendering") else "applied_immediately", "task": self.get_task(task_id)}
+
+    def duplicate_task(self, task_id: str) -> dict[str, Any]:
+        t = self.get_task(task_id)
+        if not t:
+            raise ValueError(f"Task not found: {task_id}")
+        dup = self.create_task(
+            task_type=t["task_type"],
+            instructions=t["instructions"],
+            queue_name=t["queue_name"],
+            config=json.loads(t.get("config_json") or "{}"),
+            priority=int(t["priority"]),
+        )
+        self.record_audit("task_duplicated", source="owner", task_id=dup["task_id"], resource=task_id)
+        return dup
+
+    def archive_task(self, task_id: str) -> dict[str, Any]:
+        with self.connect() as conn:
+            conn.execute("UPDATE autonomous_tasks SET status='ARCHIVED', archived=1, updated_at=datetime('now','localtime') WHERE task_id=?", (task_id,))
+        self.record_audit("task_archived", source="owner", task_id=task_id)
+        return self.get_task(task_id) or {}
+
+    def export_task_data(self, task_id: str) -> dict[str, Any]:
+        t = self.get_task(task_id)
+        if not t:
+            raise ValueError(f"Task not found: {task_id}")
+        return {
+            "task": t,
+            "checkpoints": self.get_checkpoints(task_id),
+            "logs": self.get_logs(task_id, limit=200),
+            "subtasks": self.get_subtask_tree(task_id),
+            "exported_at": datetime.now().isoformat(),
+        }
 
     # ------------------------------------------------------------------
     # Task Control Actions (Start / Pause / Resume / Retry / Cancel / Priority)
@@ -489,23 +825,19 @@ class PersistentTaskEngine:
         if not t:
             raise ValueError(f"Task not found: {task_id}")
         act = action.strip().lower()
-        if act == "pause":
-            self.update_task(task_id, status="Paused")
-            self.log(task_id, "Task paused by owner.", stage=t["current_stage"])
-        elif act in ("resume", "start"):
-            if t["status"] != "Completed":
-                self.update_task(task_id, status="Queued", next_retry_at=0.0)
-                self.log(task_id, "Task resumed/started by owner.", stage=t["current_stage"])
-        elif act == "retry":
-            self.update_task(task_id, status="Queued", next_retry_at=0.0, last_error="")
-            self.log(task_id, "Manual retry queued by owner.", stage=t["current_stage"])
-        elif act == "cancel":
+        if act in ("pause","cancel","start","resume","retry"):
+            target = {"pause":"Paused","cancel":"Cancelled"}.get(act,"Queued")
             with self.connect() as conn:
-                conn.execute(
-                    "UPDATE autonomous_tasks SET status='Cancelled', worker_id='', lease_expires_at=0.0, updated_at=datetime('now','localtime') WHERE task_id=?",
-                    (task_id,),
-                )
-            self.log(task_id, "Task explicitly cancelled by owner.", level="WARNING", stage=t["current_stage"])
+                conn.execute("BEGIN IMMEDIATE")
+                changed = conn.execute("""
+                    UPDATE autonomous_tasks SET status=?, worker_id='', lease_expires_at=0,
+                    next_retry_at=0, updated_at=datetime('now','localtime')
+                    WHERE task_id=? AND status NOT IN ('Completed','Cancelled')
+                    AND (?!='Queued' OR worker_id='')
+                """, (target,task_id,target)).rowcount
+                if changed:
+                    conn.execute("INSERT INTO task_logs(task_id,level,stage,message) VALUES (?,'INFO','control',?)",
+                                 (task_id,"Owner requested "+act))
         elif act == "priority" and priority is not None:
             prio = max(1, min(100, int(priority)))
             with self.connect() as conn:
@@ -518,18 +850,22 @@ class PersistentTaskEngine:
     # ------------------------------------------------------------------
     # Atomic Lease Claiming, Worker Heartbeats & Self-Healing Recovery
     # ------------------------------------------------------------------
-    def _dependencies_satisfied(self, conn: sqlite3.Connection, deps_json: str) -> bool:
+    def _dependencies_satisfied(self, conn, row):
         try:
-            deps = json.loads(deps_json or "[]")
-        except Exception:
-            deps = []
-        if not deps:
-            return True
-        for dep_id in deps:
-            row = conn.execute("SELECT status FROM autonomous_tasks WHERE task_id = ?", (dep_id,)).fetchone()
-            if not row or row["status"] != "Completed":
+            deps = json.loads(row["dependencies_json"])
+            if not isinstance(deps,list) or not all(isinstance(d,str) for d in deps):
+                raise ValueError()
+        except (TypeError,ValueError):
+            deps = [""]
+        ready = True
+        for dep in deps:
+            parent = conn.execute("SELECT status FROM autonomous_tasks WHERE task_id=?", (dep,)).fetchone()
+            if not parent or parent["status"] == "Cancelled":
+                conn.execute("UPDATE autonomous_tasks SET status='Paused',last_error=? WHERE task_id=?",
+                             ("Missing or cancelled prerequisite: "+dep,row["task_id"]))
                 return False
-        return True
+            ready = ready and parent["status"] == "Completed"
+        return ready
 
     def claim_next_task(self, queue_name: str, worker_id: str, lease_sec: float = 120.0) -> dict[str, Any] | None:
         """Atomically claim the highest-priority runnable task for a specific queue with worker lease."""
@@ -538,6 +874,8 @@ class PersistentTaskEngine:
         now = time.time()
         with self.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            if conn.execute("SELECT emergency_stop FROM emergency_control WHERE id=1").fetchone()[0]:
+                return None
             rows = conn.execute(
                 """
                 SELECT * FROM autonomous_tasks
@@ -545,17 +883,16 @@ class PersistentTaskEngine:
                   AND status IN ('Queued', 'Retrying', 'Recovering')
                   AND next_retry_at <= ?
                 ORDER BY priority DESC, created_at ASC
-                LIMIT 25
                 """,
                 (queue_name, now),
-            ).fetchall()
+            )
             for r in rows:
-                if not self._dependencies_satisfied(conn, r["dependencies_json"]):
+                if not self._dependencies_satisfied(conn, r):
                     continue
                 conn.execute(
                     """
                     UPDATE autonomous_tasks
-                    SET status = 'Running', worker_id = ?, lease_expires_at = ?, updated_at = datetime('now', 'localtime')
+                    SET status = 'Running', generation=generation+1, worker_id = ?, lease_expires_at = ?, updated_at = datetime('now', 'localtime')
                     WHERE task_id = ?
                     """,
                     (worker_id, now + lease_sec, r["task_id"]),
@@ -563,12 +900,14 @@ class PersistentTaskEngine:
                 return dict(conn.execute("SELECT * FROM autonomous_tasks WHERE task_id = ?", (r["task_id"],)).fetchone())
         return None
 
-    def renew_lease(self, task_id: str, worker_id: str, lease_sec: float = 120.0) -> None:
+    def renew_lease(self, task_id, worker_id, lease_sec=120.0, *, generation):
         with self.connect() as conn:
-            conn.execute(
-                "UPDATE autonomous_tasks SET lease_expires_at = ?, updated_at = datetime('now', 'localtime') WHERE task_id = ? AND worker_id = ?",
-                (time.time() + lease_sec, task_id, worker_id),
-            )
+            now = time.time()
+            return conn.execute("""
+                UPDATE autonomous_tasks SET lease_expires_at=?
+                WHERE task_id=? AND worker_id=? AND generation=? AND lease_expires_at>?
+                AND (SELECT emergency_stop FROM emergency_control WHERE id=1)=0
+            """,(now+lease_sec,task_id,worker_id,generation,now)).rowcount == 1
 
     def record_worker_heartbeat(self, worker_id: str, queue_name: str, status: str, current_task_id: str = "") -> None:
         snap = self.resources.snapshot()
@@ -634,10 +973,15 @@ class PersistentTaskEngine:
             self.notify("task_recovered", "", "Task Auto-Recovered", "Unfinished task recovered from checkpoint after worker interruption.")
 
         # 2. Resume Waiting for Credits when any provider is healthy again
+        if getattr(self, "reload_settings", None):
+            current = self.reload_settings()
+            if current.db_path.resolve() == self.db_path.resolve():
+                self.failover.settings = current
         snap_prov = self.failover.get_dashboard_snapshot()
         if snap_prov["active_provider"] != "none":
             with self.connect() as conn:
-                waiting_cr = conn.execute("SELECT task_id FROM autonomous_tasks WHERE status = 'Waiting for Credits'").fetchall()
+                conn.execute("BEGIN IMMEDIATE")
+                waiting_cr = conn.execute("SELECT task_id FROM autonomous_tasks WHERE status IN ('Waiting for Credits','Waiting for Provider')").fetchall()
                 for r in waiting_cr:
                     conn.execute(
                         "UPDATE autonomous_tasks SET status = 'Recovering', next_retry_at = 0.0, updated_at = datetime('now','localtime') WHERE task_id = ?",
@@ -653,6 +997,7 @@ class PersistentTaskEngine:
         res_snap = self.resources.snapshot()
         if res_snap["disk_ok"] and res_snap["ram_ok"]:
             with self.connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
                 waiting_res = conn.execute("SELECT task_id FROM autonomous_tasks WHERE status = 'Waiting for Resources'").fetchall()
                 for r in waiting_res:
                     conn.execute(
@@ -674,8 +1019,11 @@ class PersistentTaskEngine:
             "backed_up_at": datetime.now().isoformat(),
             "tasks": self.list_tasks(limit=200),
         }
-        tmp = self.backup_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp = self.backup_path.with_suffix(f".{uuid.uuid4().hex}.tmp")
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf8") as handle:
+            json.dump(payload,handle,ensure_ascii=False)
+            handle.flush()
+            os.fsync(handle.fileno())
         os.replace(tmp, self.backup_path)
         return self.backup_path
 
@@ -707,21 +1055,26 @@ class PersistentTaskEngine:
             ]
 
     def dashboard_summary(self) -> dict[str, Any]:
-        tasks = self.list_tasks(limit=300)
         counts: dict[str, int] = {st: 0 for st in TASK_STATUSES}
-        for t in tasks:
-            counts[t["status"]] = counts.get(t["status"], 0) + 1
         with self.connect() as conn:
-            workers = [dict(r) for r in conn.execute("SELECT * FROM worker_heartbeats ORDER BY queue_name, worker_id").fetchall()]
+            counts.update(dict(conn.execute("SELECT status,count(*) FROM autonomous_tasks GROUP BY status")))
+            workers = [dict(r) for r in conn.execute("SELECT * FROM worker_heartbeats WHERE last_beat_at>? ORDER BY queue_name, worker_id", (time.time()-75,))]
+            retried, recovered = conn.execute("""
+                SELECT count(*),count(CASE WHEN status='Completed' THEN 1 END)
+                FROM autonomous_tasks WHERE retry_count>0
+            """).fetchone()
         return {
-            "total": len(tasks),
+            "total": sum(counts.values()),
+            "retried_tasks": retried,
+            "completed_after_retry": recovered,
+            "busy_workers": sum(w["status"]=="busy" for w in workers),
             "active": counts["Running"] + counts["Processing"] + counts["Rendering"] + counts["Validating"] + counts["Switching API"],
             "pending": counts["Queued"],
             "completed": counts["Completed"],
             "recovering": counts["Recovering"],
             "rendering": counts["Rendering"],
             "retrying": counts["Retrying"],
-            "waiting": counts["Waiting for Resources"] + counts["Waiting for Credits"] + counts["Paused"],
+            "waiting": counts["Waiting for Resources"] + counts["Waiting for Credits"] + counts["Waiting for Provider"] + counts["Paused"],
             "cancelled": counts["Cancelled"],
             "counts": counts,
             "resources": self.resources.snapshot(),
@@ -752,9 +1105,33 @@ class ParallelTaskPool:
         self.poll_interval_sec = poll_interval_sec
         self.backoff_base_sec = backoff_base_sec
         self._stop = threading.Event()
+        self.heartbeat_interval = 20.0
         self._threads: list[threading.Thread] = []
 
     def execute_one_task(self, task: dict[str, Any], worker_id: str) -> str:
+        tid = task["task_id"]
+        stop = threading.Event()
+        self.engine._local.claim = (tid, task["generation"], worker_id)
+        def heartbeat():
+            while not stop.wait(self.heartbeat_interval):
+                try:
+                    if not self.engine.renew_lease(tid, worker_id, generation=task["generation"]):
+                        return
+                    self.engine.record_worker_heartbeat(worker_id, task["queue_name"], "busy", tid)
+                except Exception:
+                    logger.exception("Could not refresh lease for %s", tid)
+        try:
+            if not self.engine.renew_lease(tid, worker_id, generation=task["generation"]):
+                return self.engine.get_task(tid)["status"]
+            threading.Thread(target=heartbeat, daemon=True).start()
+            return self._dispatch(task, worker_id)
+        except TaskCancelledError:
+            return self.engine.get_task(tid)["status"]
+        finally:
+            stop.set()
+            self.engine._local.claim = None
+
+    def _dispatch(self, task, worker_id):
         """Execute a single claimed task with resource checks, failover handling, retry backoff, and cancellation guard."""
         tid = task["task_id"]
         qname = task["queue_name"]
@@ -780,6 +1157,8 @@ class ParallelTaskPool:
             self.engine.check_not_cancelled(tid)
             result = handler(task, self.engine)
             self.engine.check_not_cancelled(tid)
+            if not isinstance(result,dict) or not (result.get("assets") or result.get("output_path")):
+                raise ReviewRequired("Handler returned no deliverable")
             self.engine.update_task(
                 tid,
                 status="Completed",
@@ -790,16 +1169,25 @@ class ParallelTaskPool:
                 estimated_remaining_sec=0.0,
                 last_error="",
             )
-            self.engine.log(tid, "Task completed and output verified.", stage="completed")
+            self.engine.log(tid, "Task completed.", stage="completed")
             self.engine.notify("task_completed", tid, f"Task Completed ({task['task_type']})", f"Task {tid} finished successfully.")
             return "Completed"
         except TaskCancelledError as exc:
             cur = self.engine.get_task(tid)
-            final_st = cur["status"] if cur and cur["status"] in ("Cancelled", "Paused") else "Cancelled"
+            final_st = cur["status"] if cur else "Cancelled"
             self.engine.log(tid, str(exc), level="WARNING", stage="cancelled")
             return final_st
+        except (BudgetExceeded, BudgetUnavailable) as exc:
+            self.engine.update_task(tid, status="Retrying", retry_count=task["retry_count"]+1,
+                                    last_error="Local request limit or unavailable quota store",
+                                    next_retry_at=time.time()+getattr(exc,"seconds",60))
+            return "Retrying"
+        except ReviewRequired as exc:
+            self.engine.update_task(tid, status="Paused", last_error=str(exc))
+            self.engine.notify("review", tid, "Task needs review", str(exc))
+            return "Paused"
         except AllProvidersUnavailableError as exc:
-            target_st = "Waiting for Credits" if exc.credits_exhausted else "Waiting for Resources"
+            target_st = "Waiting for Credits" if exc.credits_exhausted else "Waiting for Provider"
             delay = min(120.0, self.backoff_base_sec * (2 ** min(int(task["retry_count"]), 4)) + random.uniform(0.1, 0.5))
             self.engine.update_task(
                 tid,
@@ -823,17 +1211,29 @@ class ParallelTaskPool:
             return "Waiting for Resources"
         except Exception as exc:
             retries = int(task["retry_count"]) + 1
-            delay = min(180.0, self.backoff_base_sec * (2 ** min(retries - 1, 5)) + random.uniform(0.05, 0.35))
+            delay = min(900.0, self.backoff_base_sec * (2 ** min(retries - 1, 10)) + random.uniform(0.05, 0.35))
+            delay = max(delay, getattr(exc, "seconds", 0) or 0)
             # Never abandon recoverable tasks: retry with jittered exponential backoff; after 5 rapid tries move to Recovering queue
             next_status = "Retrying" if retries <= 5 else "Recovering"
+            from modules.media_engine import MissingVisuals
+            from modules.narration_quality import UnusableSpeech
+            from modules.video_providers import ProvidersWaiting
+            reason = type(exc).__name__
+            if isinstance(exc,MissingVisuals) and getattr(exc,"stock_reset",0):
+                delay = exc.stock_reset
+                reason = f"Pixabay quota reset in {delay}s. " + str(exc)[:200]
+            elif isinstance(exc,(MissingVisuals,UnusableSpeech)):
+                reason = str(exc)[:240]
+            elif isinstance(exc,ProvidersWaiting):
+                reason = "Speech or media service unavailable"
             self.engine.update_task(
                 tid,
                 status=next_status,
                 retry_count=retries,
                 next_retry_at=time.time() + delay,
-                last_error=f"{type(exc).__name__}: {exc}",
+                last_error=reason,
             )
-            self.engine.log(tid, f"Recoverable failure (#{retries}): {exc} — retrying in {delay:.1f}s", level="WARNING", stage=task["current_stage"])
+            self.engine.log(tid, f"Recoverable failure (#{retries}): {reason} — retrying in {delay:.1f}s", level="WARNING", stage=task["current_stage"])
             return next_status
         finally:
             self.engine.record_worker_heartbeat(worker_id, qname, "idle", "")
