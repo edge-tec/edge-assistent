@@ -1011,17 +1011,35 @@ class VoiceToolRegistry:
             return {"ok": False, "error": str(exc)[:180]}
 
     def reply_to_facebook_comment(self, comment_id: str, reply_text: str) -> dict[str, Any]:
-        """Post a direct reply to a Facebook Page comment by its comment_id."""
+        """Post a direct reply to a Facebook Page comment by its comment_id (strict 1-reply-only)."""
+        import re
         import requests
         from database.community_db import CommunityDB
         if self.settings.dry_run:
             return {"ok": True, "status": "dry_run", "sent": False}
-        self.triggered_actions.append(f"reply_to_facebook_comment({comment_id})")
         token = (self.settings.fb_page_access_token or "").strip()
         cid = (comment_id or "").strip()
         msg = (reply_text or "").strip()
-        if not token or not cid or not msg:
-            return {"ok": False, "error": "comment_id, reply_text এবং Facebook Page Access Token প্রয়োজন।"}
+        if not token or not msg:
+            return {"ok": False, "error": "reply_text এবং Facebook Page Access Token প্রয়োজন।"}
+
+        comm_db = CommunityDB(self.settings.db_path)
+        # If the LLM passed a placeholder like 'latest' or blank instead of a real numeric FB comment_id, resolve the newest unanswered comment automatically
+        if not cid or not re.fullmatch(r"[0-9_]{6,}", cid):
+            recent = self.read_facebook_post_comments(limit=10)
+            unanswered = [
+                c for c in (recent.get("comments") or [])
+                if c.get("comment_id") and not comm_db.is_already_replied(str(c["comment_id"]))
+            ]
+            if not unanswered:
+                return {"ok": True, "status": "skipped", "message": "রিপ্লাই দেওয়ার মতো কোনো নতুন আনরিপ্লাইড কমেন্ট পাওয়া যায়নি।"}
+            cid = str(unanswered[0]["comment_id"])
+
+        # Strict 1-reply-only guard
+        if comm_db.is_already_replied(cid):
+            return {"ok": True, "status": "already_replied", "comment_id": cid, "message": "এই কমেন্টে আগেই রিপ্লাই দেওয়া হয়েছে।"}
+
+        self.triggered_actions.append(f"reply_to_facebook_comment({cid})")
         try:
             r = requests.post(
                 f"https://graph.facebook.com/v21.0/{cid}/comments",
@@ -1032,7 +1050,7 @@ class VoiceToolRegistry:
             if r.status_code != 200:
                 err = (data.get("error") or {}).get("message") or f"HTTP {r.status_code}"
                 return {"ok": False, "error": err, "hint": "Token-এ pages_manage_engagement পারমিশন থাকতে হবে।"}
-            CommunityDB(self.settings.db_path).log_interaction(
+            comm_db.log_interaction(
                 platform="facebook",
                 interaction_type="comment",
                 external_id=cid,
@@ -1391,12 +1409,43 @@ class VoiceToolRegistry:
     ) -> dict[str, Any]:
         """Execute the Autonomous AI YouTube Studio full workflow (research, script, storyboard, subtitles, 3 thumbnails, Shorts, SEO, >=90/100 QA gate, 16-folder workspace)."""
         from modules.operations import Ops
+        from modules.youtube_studio_engine import PUBLISHING_MODES
+
+        clean_channel = (channel_name or "").strip() or "Main Channel"
+        clean_lang = (language or "").strip() or "Bangla"
+        raw_mode = (publishing_mode or "").strip().lower()
+        mode_aliases = {
+            "auto": "fully_autonomous",
+            "autonomous": "fully_autonomous",
+            "live": "fully_autonomous",
+            "public": "fully_autonomous",
+            "publish": "fully_autonomous",
+            "approval": "approval_required",
+            "review": "approval_required",
+            "draft": "draft",
+        }
+        clean_mode = raw_mode if raw_mode in PUBLISHING_MODES else mode_aliases.get(raw_mode, "approval_required")
+        note = ""
+        if clean_mode == "fully_autonomous" and not self.settings.dry_run:
+            if not self.settings.youtube_channel_id or not self.settings.youtube_token_file.is_file():
+                clean_mode = "approval_required"
+                note = "YouTube OAuth বা Channel ID যুক্ত না থাকায় ভিডিওটি Approval Required মোডে কিউ করা হয়েছে—তৈরি শেষ হলে ড্যাশবোর্ডে দেখতে পারবেন।"
+
         ops = Ops(self.settings)
-        jid = ops.enqueue_studio(topic, channel_name=channel_name, language=language,
-                                 publishing_mode=publishing_mode)
+        jid = ops.enqueue_studio(
+            (topic or "").strip(),
+            channel_name=clean_channel,
+            language=clean_lang,
+            publishing_mode=clean_mode,
+        )
         self.triggered_actions.append(f"run_autonomous_youtube_studio_project({jid})")
         with ops.db() as db:
-            return dict(db.execute("SELECT id, status, dry FROM ops_jobs WHERE id=?", (jid,)).fetchone())
+            row = dict(db.execute("SELECT id, status, dry FROM ops_jobs WHERE id=?", (jid,)).fetchone())
+        if note:
+            row["note"] = note
+        row["publishing_mode"] = clean_mode
+        row["channel_name"] = clean_channel
+        return row
 
     def get_youtube_studio_projects_status(self, channel_name: str = "") -> dict[str, Any]:
         """List Autonomous YouTube Studio channel profiles and recent production projects with QA scores and workflow statuses."""
@@ -1427,7 +1476,7 @@ class VoiceToolRegistry:
                     if status in ("pending","review","awaiting_approval","dry_run","unconfirmed","saved","sent","queued"):
                         outcome = status
                     if value.get("error") or value.get("ok") is False or status in ("failed","error"):
-                        outcome,error = "failed","Tool error"
+                        outcome, error = "failed", str(value.get("error") or "Tool error")[:160]
                 return value
             except Exception as exc:
                 outcome,error = "failed",type(exc).__name__
