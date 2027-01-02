@@ -221,9 +221,29 @@ class ProactiveEngine:
                 AND alert_key='booking:'||client_bookings.id||':'||substr(event_datetime,1,10))""",
                 ((current-timedelta(hours=1)).strftime("%Y-%m-%d %H:%M"),))
 
-        # 3) Background worker failed/review job watchdog
+        # 3) Background worker failed/review job watchdog (real worker jobs only — never synchronous chat 'activity' logs)
         ops = Ops(self.settings)
+        # Auto-acknowledge stale alerts from old chat 'activity' logs or already-resolved/cancelled jobs
+        with self.connect() as db:
+            db.execute(
+                """UPDATE proactive_alerts SET acknowledged=1
+                   WHERE acknowledged=0 AND alert_type='job_watchdog'
+                   AND (
+                       message LIKE 'activity:%'
+                       OR alert_key IN (
+                           SELECT 'job:' || id || ':' || status FROM ops_jobs WHERE kind='activity'
+                       )
+                       OR alert_key IN (
+                           SELECT 'job:' || id || ':failed' FROM ops_jobs WHERE status IN ('done','cancelled','queued','running')
+                       )
+                       OR alert_key IN (
+                           SELECT 'job:' || id || ':review' FROM ops_jobs WHERE status IN ('done','cancelled','queued','running')
+                       )
+                   )"""
+            )
         for job in ops.jobs(limit=20):
+            if job.get("kind") == "activity":
+                continue
             if job.get("status") in ("failed", "review"):
                 alert = self.create_alert(
                     alert_key=f"job:{job['id']}:{job['status']}",

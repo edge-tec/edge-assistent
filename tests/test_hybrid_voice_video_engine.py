@@ -312,6 +312,66 @@ class TestHybridVoiceSubtitleVideoEngine(unittest.TestCase):
         ):
             self.assertIn(expected, paths, f"Missing FastAPI route: {expected}")
 
+    def test_08_voice_tools_resilience_and_proactive_activity_cleanup(self) -> None:
+        from database.db import VideoBrainDB
+        from modules.operations import Ops
+        from modules.proactive_engine import ProactiveEngine
+        from modules.voice_tools import VoiceToolRegistry
+
+        cfg = Settings(
+            db_path=self.root / "db" / "alerts_test.db",
+            output_dir=self.root / "output",
+            log_file=self.root / "logs" / "alerts_test.log",
+            dry_run=False,
+            youtube_channel_id="",
+            fb_page_access_token="fake_token",
+            fb_page_id="1177418302116197",
+        )
+        db = VideoBrainDB(cfg.db_path)
+        vt = VoiceToolRegistry(cfg, db)
+
+        # 1) run_autonomous_youtube_studio_project must never raise ValueError on invalid mode or missing YouTube OAuth
+        res_yt = vt.run_autonomous_youtube_studio_project(
+            topic="Bangladesh AI Future",
+            channel_name="",
+            language="",
+            publishing_mode="fully_autonomous",
+        )
+        self.assertTrue(res_yt["ok"])
+        self.assertEqual(res_yt["publishing_mode"], "approval_required")
+        self.assertEqual(res_yt["channel_name"], "Main Channel")
+
+        # 2) reply_to_facebook_comment skips own-page comments & handles blank reply_text gracefully
+        with patch.object(
+            vt,
+            "read_facebook_post_comments",
+            return_value={
+                "ok": True,
+                "comments": [{"comment_id": "1177418302116197_999999", "is_own_page": True, "message": "Page own reply"}],
+            },
+        ):
+            res_fb = vt.reply_to_facebook_comment("latest", "")
+            self.assertTrue(res_fb["ok"])
+            self.assertEqual(res_fb["status"], "skipped")
+
+        # 3) ProactiveEngine must NOT turn synchronous 'activity' logs into failed background job cards
+        #    and MUST auto-acknowledge stale old 'activity:' job_watchdog alerts
+        ops = Ops(cfg)
+        ops.activity("reply_to_facebook_comment", "failed", error="Tool error")
+        pe = ProactiveEngine(cfg)
+        stale = pe.create_alert(
+            alert_key="job:8:failed",
+            alert_type="job_watchdog",
+            severity="warning",
+            title="⚠️ ব্যাকগ্রাউন্ড জব #8 (failed)",
+            message="activity: reply_to_facebook_comment — Tool error",
+            notify_telegram=False,
+        )
+        self.assertIsNotNone(stale)
+        pe.run_cycle()
+        active_watchdogs = [a for a in pe.list_alerts(include_acknowledged=False) if a["alert_type"] == "job_watchdog"]
+        self.assertEqual(active_watchdogs, [])
+
 
 if __name__ == "__main__":
     unittest.main()
