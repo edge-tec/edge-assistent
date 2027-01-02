@@ -285,3 +285,16 @@ def api_reset_provider(provider_id: str) -> dict[str, Any]:
     mgr = ProviderFailoverManager(live_settings())
     mgr.reset_provider(provider_id)
     return {"ok": True, "provider_id": provider_id}
+
+
+class ComputerPoll(BaseModel):
+    device: str = Field(min_length=1,max_length=40)
+    job: str = Field(default="",max_length=32)
+    status: str = Field(default="",max_length=10)
+    result: str = Field(default="",max_length=240)
+
+
+@router.post("/tasks/desktop-poll")
+def desktop_poll(body: ComputerPoll):
+    from modules.computer_queue import exchange
+    return exchange(PersistentTaskEngine(live_settings()),body.device,body.job,body.status,body.result)

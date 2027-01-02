@@ -1055,6 +1055,8 @@ class ChannelPublishingScheduler:
         engine = PersistentTaskEngine(self.settings)
 
         for sched in self.list_schedules():
+            if engine.get_emergency_stop()["active"]:
+                break
             if not sched.get("enabled"):
                 continue
             tz = ZoneInfo(sched.get("timezone_name") or "Asia/Dhaka")

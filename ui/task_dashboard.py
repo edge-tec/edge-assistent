@@ -382,6 +382,10 @@ def render_task_center(settings: Settings) -> None:
     st.subheader(":material/hub: Central Persistent Task, Storage, Schedule & Recovery Hub")
 
     panel(settings)
+    from ui.computer_control import render as computer_panel
+    computer_panel(settings)
+    from ui.work_planner import render
+    render(settings)
     with st.expander("➕ Assign New Persistent Parallel Task (Zero Blocking)", expanded=False):
         with st.form("submit_autonomous_task_form", clear_on_submit=True):
             fc1, fc2, fc3 = st.columns([1.4, 1.0, 0.8])

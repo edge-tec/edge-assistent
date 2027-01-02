@@ -121,6 +121,8 @@ def render_knowledge_tab(settings: Settings) -> None:
     st.subheader(":material/menu_book: Business Knowledge Base (RAG) & Proactive Alerts")
     st.caption("gemini-embedding-2 সিম্যান্টিক মেমোরিতে আপনার প্রাইস লিস্ট, প্যাকেজ ও নোট সেভ করুন এবং প্রো-অ্যাক্টিভ অ্যালার্ট মনিটর করুন।")
 
+    from ui.personal_learning import panel
+    panel(settings, rag)
     k_col, a_col = st.columns([1.35, 1.0], gap="large")
 
     with k_col:

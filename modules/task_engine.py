@@ -383,6 +383,8 @@ class PersistentTaskEngine:
     # ------------------------------------------------------------------
     def set_emergency_stop(self, active: bool, reason: str = "") -> dict[str, Any]:
         with self.connect() as conn:
+            if active and conn.execute("SELECT 1 FROM sqlite_master WHERE name='desktop_jobs'").fetchone():
+                conn.execute("UPDATE desktop_jobs SET status='cancelled' WHERE status IN ('pending','offered')")
             conn.execute(
                 "UPDATE emergency_control SET emergency_stop=?, reason=?, updated_at=datetime('now','localtime') WHERE id=1",
                 (1 if active else 0, reason[:240]),

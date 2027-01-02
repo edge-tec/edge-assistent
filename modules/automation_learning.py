@@ -6,13 +6,26 @@ from modules import skill_learning, video_skills
 def writing_context(cfg, topic, profile):
     if profile not in ("short", "long", "reels"):
         return "", {}
-    pack = video_skills.recommend(video_skills.catalog(cfg.db_path), topic)
+    packs = video_skills.resolve(cfg, topic)
+    if not packs:
+        suggested = video_skills.recommend(video_skills.catalog(cfg.db_path), topic)
+        packs = [suggested] if suggested else []
+    pack = packs[0] if packs else None
+    from modules.memory_store import AssistantMemoryStore
+    store = AssistantMemoryStore(cfg.db_path)
+    with store.connect() as db:
+        lessons = db.execute("""SELECT category, fact_value FROM assistant_memory
+            WHERE category IN (?,?) ORDER BY updated_at DESC,id DESC LIMIT 6""",
+            ("success_"+profile, "failure_"+profile)).fetchall()
+    hints = "\n".join(("Repeat: " if tag.startswith("success") else "Avoid: ") + note[:300]
+                       for tag, note in lessons)
     edits = skill_learning.examples(cfg.db_path, profile)
     performance = skill_learning.guidance(cfg, profile)
     context = "\n".join(filter(None, [
-        pack.context()[:4000] if pack else "", edits, performance
+        *(item.context()[:4000//len(packs)] for item in packs), edits, performance, hints
     ]))
     return context, {"format": profile, "skill": pack.key if pack else None,
+                     "skills": {item.key:item.revision for item in packs}, "lessons":len(lessons),
                      "revision": pack.revision if pack else None,
                      "approved_examples": bool(edits), "performance": bool(performance)}
 

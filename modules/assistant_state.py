@@ -116,12 +116,22 @@ class AssistantState(AssistantMemoryStore):
                     SELECT ?,?,? FROM voice_preferences WHERE remember=1 AND revision=?""",
                     (user[:1200],answer[:2400],time.time(),revision))
 
+    def revise_turn(self, turn_id, answer):
+        with self.connect() as db:
+            if answer is None:
+                db.execute("DELETE FROM voice_context WHERE id=?", (turn_id,))
+            elif answer.strip():
+                db.execute("UPDATE voice_context SET assistant=? WHERE id=?", (answer[:2400], turn_id))
+            else:
+                raise ValueError("Empty correction")
+            db.execute("UPDATE voice_preferences SET revision=revision+1 WHERE id=1")
+
     def recall(self, query, recent):
         if not self.preferences()["remember"]:
             return recent
         with self.connect() as db:
             latest_rows = db.execute("SELECT * FROM voice_context ORDER BY id DESC LIMIT 6").fetchall()
-            all_rows = db.execute("SELECT * FROM voice_context ORDER BY id DESC LIMIT 1000").fetchall()
+
         def words(text):
             return set(re.findall(r"[a-z0-9\u0980-\u09ff]{3,}",text.lower()))
         terms = words(query)
@@ -140,7 +150,11 @@ class AssistantState(AssistantMemoryStore):
         # 2. Also pull up to 4 keyword-matched older turns from lifetime history
         if terms:
             matched = 0
-            for row in sorted(all_rows, key=score, reverse=True):
+            import heapq
+            with self.connect() as db:
+                rows = db.execute("SELECT * FROM voice_context ORDER BY id DESC")
+                ranked = heapq.nlargest(20, rows, key=score)
+            for row in ranked:
                 if row["id"] in chosen or row["assistant"] in known:
                     continue
                 if score(row) > 0:
@@ -151,23 +165,26 @@ class AssistantState(AssistantMemoryStore):
                         break
 
         restored = [{"user": r["user"], "assistant": r["assistant"]} for r in sorted(chosen.values(), key=lambda r: r["id"])]
+        # Preserve the strongest historical match within the agent's eight-turn budget.
+        if terms and chosen:
+            best = max(chosen.values(), key=score)
+            if score(best) and best["assistant"] not in {r["assistant"] for r in restored[-(8-min(5,len(recent))):]}:
+                budget = 7-min(5,len(recent))
+                restored = [{"user":best["user"],"assistant":best["assistant"]}] + restored[-budget:]
         return restored + recent[-5:]
 
     def search_lifetime_history(self, query: str = "", limit: int = 20) -> list[dict]:
         """Search and return lifetime saved conversation turns with timestamps."""
         from datetime import datetime
+        import heapq
+        terms = set((query or "").lower().split())
+        def score(row):
+            blob = (row["user"]+" "+row["assistant"]).lower()
+            return sum(t in blob for t in terms)
         with self.connect() as db:
-            rows = db.execute("SELECT id, user, assistant, created FROM voice_context ORDER BY id DESC LIMIT 2000").fetchall()
-        terms = set(re.findall(r"[a-z0-9\u0980-\u09ff]{2,}", (query or "").lower()))
-        if terms:
-            def _sc(r):
-                blob = f"{r['user']} {r['assistant']}".lower()
-                return sum(1 for t in terms if t in blob)
-            scored = [r for r in rows if _sc(r) > 0]
-            scored.sort(key=lambda r: (_sc(r), r["id"]), reverse=True)
-            picked = scored[:limit]
-        else:
-            picked = rows[:limit]
+            rows = db.execute("SELECT * FROM voice_context ORDER BY id DESC")
+            picked = ([r for r in heapq.nlargest(limit, rows, key=score) if score(r)]
+                      if terms else rows.fetchmany(limit))
         out = []
         for r in picked:
             ts = datetime.fromtimestamp(float(r["created"])).strftime("%Y-%m-%d %H:%M") if r["created"] else ""

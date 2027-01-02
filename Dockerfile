@@ -8,7 +8,7 @@ ENV APP_HOST=0.0.0.0 PYTHONDONTWRITEBYTECODE=1 \
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     g++ \
     espeak-ng \
-    ffmpeg \
+    poppler-utils ffmpeg \
     fonts-noto-core \
     tzdata \
     util-linux \

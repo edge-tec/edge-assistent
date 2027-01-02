@@ -9,7 +9,7 @@ cd "$APP_DIR"
 echo "=== [1/5] Checking Python 3.11+ & FFmpeg ==="
 if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
   if command -v apt-get >/dev/null 2>&1; then
-    sudo apt-get update -y && sudo apt-get install -y ffmpeg python3-venv python3-pip fonts-noto-core tzdata
+    sudo apt-get update -y && sudo apt-get install -y poppler-utils ffmpeg python3-venv python3-pip fonts-noto-core tzdata
   fi
 fi
 

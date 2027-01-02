@@ -110,6 +110,7 @@ class AssistantMemoryStore:
             relevant = self.search(query, limit)
             seen = {row["id"] for row in relevant}
             facts = (relevant + [row for row in facts if row["id"] not in seen])[:limit]
+        facts = [f for f in facts if not f["category"].startswith(("success_", "failure_"))]
         if not facts:
             return ""
         import json

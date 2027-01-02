@@ -120,3 +120,11 @@ The voice_runtime volume keeps the Python environment and model files. Reinstall
 2. Test a fresh voice sample, then try the diagnostic digit challenge within 90 seconds. Also test an unrelated speaker and a mixed recording. Speaker grouping is heuristic. A successful diagnostic does not authorize a command or certify spoof resistance.
 3. Voice settings offers server Whisper, noise suppression, interruption, continuous or single-turn listening and guest questions. The guest path only handles time, date and help. Keep the admin session under your control. It is not a guest account.
 4. Save pronunciation overrides as one term = spoken form per line. They affect synthesized speech, not displayed text or tool inputs. Verify an example and remove it by deleting the line.
+
+## Phase 4 project planner
+
+Keep the worker running with the same persistent database and timezone as the dashboard. Use TZ=Asia/Dhaka for Bangladesh. In Task Center, enter a project name, writing goal and deadline. Submission queues three AI stages immediately. Each may consume provider quota. The deadline ranks queued steps automatically and replaces manual priority changes on those steps. Reusing the same project, goal and deadline returns the same chain.
+
+The planner posts a local briefing on the first worker tick at or after 08:00 each day and reminders within 24 hours of the deadline and after expiry. A late start produces the current briefing only. Recurring task schedules use run_once or skip according to their missed-run setting. Check the project table after a refresh. Review the final text before acting on it. Checks for missing, short or repeated outputs cannot certify factual accuracy.
+
+Emergency Stop blocks new queue claims and pauses planner dispatch. Already submitted third-party requests may finish. Check outstanding work before clearing the stop. After interruption allow the worker lease to expire for recovery. A provider call interrupted before checkpoint storage may be repeated.
