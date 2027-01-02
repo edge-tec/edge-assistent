@@ -63,8 +63,9 @@ def watch_facebook_community(ops):
 
 
 def watch_competitor_trends(ops):
-    """Automated 24/7 competitor viral outlier tracker (scans every 6 hours)."""
+    """Automated 24/7 competitor viral outlier tracker + YouTube Studio 24h/48h/7d/30d analytics (every 6 hours)."""
     from modules.trend_spy import TrendSpyEngine
+    from modules.youtube_studio_engine import AutonomousYouTubeStudio
     time.sleep(45)
     while True:
         try:
@@ -74,8 +75,11 @@ def watch_competitor_trends(ops):
                 if spy.list_competitors():
                     res = spy.scan_all_competitors(max_outliers_per_channel=3)
                     logging.info("Automated Competitor Trend Spy scan: %s channels", res.get("scanned_channels", 0))
+                astats = AutonomousYouTubeStudio(current).poll_published_analytics()
+                if astats.get("recorded"):
+                    logging.info("Autonomous YT Studio analytics snapshots recorded: %s", astats)
         except Exception as exc:
-            logging.warning("Competitor Trend Spy cycle error (%s)", type(exc).__name__)
+            logging.warning("Competitor Trend Spy / Studio analytics cycle error (%s)", type(exc).__name__)
         time.sleep(6 * 3600)
 
 

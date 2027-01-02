@@ -106,6 +106,24 @@ class AutonomousYouTubeStudioTests(unittest.TestCase):
         self.assertIn("run_autonomous_youtube_studio_project", names)
         self.assertIn("get_youtube_studio_projects_status", names)
 
+    def test_live_topic_discovery_and_checkpoint_resume(self) -> None:
+        topics = self.studio.discover_live_topics("AI Automation", region="BD", allow_network=False)
+        self.assertTrue(len(topics) >= 1)
+        self.assertGreater(topics[0]["opportunity_score"], 0.0)
+
+        rep = self.studio.run_project(
+            topic="",
+            channel_name="Resume Test Channel",
+            language="Bangla",
+            publishing_mode="draft",
+            use_ai=False,
+            render_media=False,
+            allow_network=False,
+        )
+        resumed = self.studio.resume_project(rep["project_id"], allow_network=False)
+        self.assertEqual(resumed["channel_name"], "Resume Test Channel")
+        self.assertEqual(resumed["publishing_status"], "READY_TO_PUBLISH")
+
 
 if __name__ == "__main__":
     unittest.main()

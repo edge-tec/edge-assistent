@@ -1489,8 +1489,10 @@ if active_page == "yt_studio":
                 index=1,
                 format_func=lambda m: {"draft": "Draft Mode", "approval_required": "Approval Required Mode", "fully_autonomous": "Fully Autonomous Mode"}.get(m, m),
             )
-            ys_topic = st.text_input("Video Topic (leave blank for auto-selected opportunity)", placeholder="e.g., How AI Agents Automate Real Estate in Bangladesh")
-            ys_render = st.checkbox("🎬 Render Real Media (Voiceover + Footage + 1080p MP4 -14 LUFS + 3 PNG Thumbnails + 3 Shorts MP4)", value=True)
+            ys_topic = st.text_input("Video Topic (খালি রাখলে Google Trends / Reddit / YouTube থেকে অটো-সিলেক্ট হবে)", placeholder="e.g., How AI Agents Automate Real Estate in Bangladesh")
+            ys_playlist = st.text_input("YouTube Playlist ID (Optional)", placeholder="PLxxxxxxxxxxxx")
+            ys_publish_at = st.text_input("Schedule publishAt ISO-8601 (Optional)", placeholder="2027-01-05T14:00:00Z")
+            ys_render = st.checkbox("🎬 Render Real Media (Multi-Scene xfade + BGM Ducking + 1080p MP4 -14 LUFS + 3 PNG Thumbnails + 3 Captioned Shorts)", value=True)
             if st.form_submit_button("🚀 Run Autonomous YouTube Studio Pipeline", type="primary", width="stretch"):
                 studio_eng.upsert_channel(channel_name=ys_ch, niche=ys_niche, language=ys_lang, publishing_mode=ys_mode)
                 with st.spinner("Executing full autonomous production pipeline, media rendering & >=90/100 QA gate..."):
@@ -1500,6 +1502,8 @@ if active_page == "yt_studio":
                         language=ys_lang,
                         publishing_mode=ys_mode,
                         render_media=ys_render,
+                        playlist_id=ys_playlist.strip(),
+                        publish_at=ys_publish_at.strip(),
                     )
                 st.success(
                     f"✅ Project `{rep['project_id']}` -> **{rep['publishing_status']}** | "
@@ -1525,6 +1529,11 @@ if active_page == "yt_studio":
                     st.markdown(f"**Channel:** {p['channel_name']} | **Mode:** `{p['publishing_mode']}` | **Opportunity Score:** `{p['opportunity_score']}/100`")
                     if p.get("published_url"):
                         st.markdown(f"📺 **YouTube URL:** {p['published_url']}")
+                    if p.get("status") in ("BLOCKED", "FAILED"):
+                        if st.button("🔄 Resume from Checkpoint", key=f"resume_{p['project_id']}"):
+                            with st.spinner("Resuming project from checkpoint..."):
+                                studio_eng.resume_project(p["project_id"])
+                            st.rerun()
                     st.code(p.get("project_dir", ""), language="text")
                     try:
                         rep_data = json.loads(p.get("report_json") or "{}")
