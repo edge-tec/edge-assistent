@@ -3,6 +3,7 @@ import json
 import re
 import secrets
 import time
+from typing import Any
 
 from modules.memory_store import AssistantMemoryStore
 
@@ -56,14 +57,18 @@ class AssistantState(AssistantMemoryStore):
             db.execute("INSERT OR REPLACE INTO assistant_style VALUES(1,?,?)",(address,length))
 
     def purge_expired(self):
+        # Keep lifetime conversation history in voice_context permanently; only purge expired 5-min approval tokens.
         with self.connect() as db:
-            db.execute("DELETE FROM voice_context WHERE created<?",(time.time()-2592000,))
             db.execute("DELETE FROM voice_approvals WHERE expires<=?",(time.time(),))
 
     def preferences(self):
+        import os
         with self.connect() as db:
             row = db.execute("SELECT remember,revision FROM voice_preferences WHERE id=1").fetchone()
-            return {"remember":bool(row[0]),"revision":row[1]}
+            remember_flag = bool(row[0])
+            if not remember_flag and os.getenv("LIFETIME_MEMORY_ENABLED", "").strip().lower() in ("1", "true", "yes", "on"):
+                remember_flag = True
+            return {"remember":remember_flag,"revision":row[1]}
 
     def configure(self, remember, clear=False):
         with self.connect() as db:
@@ -73,33 +78,85 @@ class AssistantState(AssistantMemoryStore):
         return self.preferences()
 
     def save_turn(self, user, answer, revision):
+        import os
+        force_lifetime = os.getenv("LIFETIME_MEMORY_ENABLED", "").strip().lower() in ("1", "true", "yes", "on")
         with self.connect() as db:
-            db.execute("""INSERT INTO voice_context(user,assistant,created)
-                SELECT ?,?,? FROM voice_preferences WHERE remember=1 AND revision=?""",
-                (user[:600],answer[:1200],time.time(),revision))
-            db.execute("""DELETE FROM voice_context WHERE created<? OR id NOT IN
-                          (SELECT id FROM voice_context ORDER BY id DESC LIMIT 100)""",(time.time()-2592000,))
+            if force_lifetime:
+                db.execute("""INSERT INTO voice_context(user,assistant,created)
+                    SELECT ?,?,? FROM voice_preferences WHERE revision=?""",
+                    (user[:1200],answer[:2400],time.time(),revision))
+            else:
+                db.execute("""INSERT INTO voice_context(user,assistant,created)
+                    SELECT ?,?,? FROM voice_preferences WHERE remember=1 AND revision=?""",
+                    (user[:1200],answer[:2400],time.time(),revision))
 
     def recall(self, query, recent):
         if not self.preferences()["remember"]:
             return recent
         with self.connect() as db:
-            rows = db.execute("SELECT * FROM voice_context WHERE created>=? ORDER BY id DESC LIMIT 100",
-                              (time.time()-2592000,)).fetchall()
+            latest_rows = db.execute("SELECT * FROM voice_context ORDER BY id DESC LIMIT 6").fetchall()
+            all_rows = db.execute("SELECT * FROM voice_context ORDER BY id DESC LIMIT 1000").fetchall()
         def words(text):
             return set(re.findall(r"[a-z0-9\u0980-\u09ff]{3,}",text.lower()))
         terms = words(query)
         def score(row):
             return len(terms & words(row["user"]+" "+row["assistant"]))
-        known = {t.get("assistant","")[:1200] for t in recent}
-        selected = []
-        for row in sorted(rows,key=score,reverse=True):
-            if (not terms or score(row)) and row["assistant"] not in known:
-                selected.append(row)
+
+        known = {t.get("assistant","")[:2400] for t in recent}
+        chosen: dict[int, Any] = {}
+
+        # 1. Always restore recent chronological turns on reconnect so immediate continuity is never lost
+        for row in latest_rows:
+            if row["assistant"] not in known:
+                chosen[row["id"]] = row
                 known.add(row["assistant"])
-            if len(selected) == 3:
-                break
-        return [{"user":r["user"],"assistant":r["assistant"]} for r in sorted(selected,key=lambda r:r["id"])] + recent[-5:]
+
+        # 2. Also pull up to 4 keyword-matched older turns from lifetime history
+        if terms:
+            matched = 0
+            for row in sorted(all_rows, key=score, reverse=True):
+                if row["id"] in chosen or row["assistant"] in known:
+                    continue
+                if score(row) > 0:
+                    chosen[row["id"]] = row
+                    known.add(row["assistant"])
+                    matched += 1
+                    if matched >= 4:
+                        break
+
+        restored = [{"user": r["user"], "assistant": r["assistant"]} for r in sorted(chosen.values(), key=lambda r: r["id"])]
+        return restored + recent[-5:]
+
+    def search_lifetime_history(self, query: str = "", limit: int = 20) -> list[dict]:
+        """Search and return lifetime saved conversation turns with timestamps."""
+        from datetime import datetime
+        with self.connect() as db:
+            rows = db.execute("SELECT id, user, assistant, created FROM voice_context ORDER BY id DESC LIMIT 2000").fetchall()
+        terms = set(re.findall(r"[a-z0-9\u0980-\u09ff]{2,}", (query or "").lower()))
+        if terms:
+            def _sc(r):
+                blob = f"{r['user']} {r['assistant']}".lower()
+                return sum(1 for t in terms if t in blob)
+            scored = [r for r in rows if _sc(r) > 0]
+            scored.sort(key=lambda r: (_sc(r), r["id"]), reverse=True)
+            picked = scored[:limit]
+        else:
+            picked = rows[:limit]
+        out = []
+        for r in picked:
+            ts = datetime.fromtimestamp(float(r["created"])).strftime("%Y-%m-%d %H:%M") if r["created"] else ""
+            out.append({"id": r["id"], "time": ts, "user": r["user"], "assistant": r["assistant"]})
+        return out
+
+    def lifetime_stats(self) -> dict[str, int]:
+        import sqlite3
+        with self.connect() as db:
+            total_turns = db.execute("SELECT COUNT(*) FROM voice_context").fetchone()[0]
+            try:
+                total_facts = db.execute("SELECT COUNT(*) FROM assistant_memory").fetchone()[0]
+            except sqlite3.Error:
+                total_facts = 0
+        return {"total_conversation_turns": int(total_turns), "total_saved_facts": int(total_facts)}
 
     def propose(self, kind, payload):
         data = json.dumps(payload,ensure_ascii=False,sort_keys=True,allow_nan=False)

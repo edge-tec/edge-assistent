@@ -909,7 +909,7 @@ class BanglaVoiceAgent:
         finally:
             pool.shutdown(wait=False,cancel_futures=True)
         reply = " ".join(started_reply)
-        if provider in ("gemini","fallback","local") and not memory_turn(self.tools.triggered_actions):
+        if reply.strip() and provider not in ("interrupted", "unavailable") and not memory_turn(self.tools.triggered_actions):
             self.tools.state.save_turn(question,reply,revision)
         yield {"type":"done","full_reply":reply,"provider":provider,"transcript":question,
                "actions":list(self.tools.triggered_actions),"total_ms":int((time.perf_counter()-t0)*1000)}

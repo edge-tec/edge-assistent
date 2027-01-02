@@ -212,6 +212,7 @@ class MultiProviderFailoverEngine:
             "read_facebook_page_posts", "read_facebook_post_comments", "reply_to_facebook_comment",
             "read_facebook_messenger_messages", "reply_to_facebook_messenger_dm",
             "get_daily_summary", "search_live_web",
+            "search_and_analyze_lifetime_memory", "remember_fact", "add_reminder", "list_upcoming_reminders",
         }
         selected_schemas = [s for s in tool_schemas if s["function"]["name"] in core_names] or tool_schemas[:12]
 
@@ -279,11 +280,11 @@ class MultiProviderFailoverEngine:
             active_tools = [s for s in tool_schemas if s["function"]["name"] in inhouse_core] or tool_schemas[:8]
 
         messages: list[dict[str, Any]] = [{"role": "system", "content": sys_text}]
-        for turn in (history or [])[-4:]:
+        for turn in (history or [])[-6:]:
             if turn.get("user"):
-                messages.append({"role": "user", "content": str(turn["user"])[:300]})
+                messages.append({"role": "user", "content": str(turn["user"])[:500]})
             if turn.get("assistant"):
-                messages.append({"role": "assistant", "content": str(turn["assistant"])[:300]})
+                messages.append({"role": "assistant", "content": str(turn["assistant"])[:500]})
         messages.append({"role": "user", "content": user_text})
 
         timeout = (5, 90) if spec.is_inhouse else (4, 14)

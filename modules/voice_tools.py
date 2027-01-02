@@ -1352,6 +1352,37 @@ class VoiceToolRegistry:
 
         return {"ok": True, "video_file": str(vp), "results": results}
 
+    def search_and_analyze_lifetime_memory(
+        self,
+        query: str = "",
+        limit: int = 20,
+    ) -> dict[str, Any]:
+        """Search and analyze the user's permanent lifetime conversation history, saved facts, and pending tasks/reminders."""
+        self.triggered_actions.append(f"search_and_analyze_lifetime_memory({query[:32]})")
+        turns = self.state.search_lifetime_history(query=query, limit=min(max(1, int(limit or 20)), 50))
+        facts = self.memory.list_facts(limit=40)
+        if query.strip():
+            q_low = query.strip().lower()
+            matched_facts = [
+                f for f in facts
+                if q_low in str(f.get("fact_key", "")).lower() or q_low in str(f.get("fact_value", "")).lower()
+            ]
+            facts_out = matched_facts or facts[:15]
+        else:
+            facts_out = facts[:20]
+        reminders = self.reminders.list_reminders(status="pending", limit=15)
+        pending_approvals = self.state.pending()
+        return {
+            "ok": True,
+            "query": query,
+            "lifetime_stats": self.state.lifetime_stats(),
+            "memory_enabled": self.state.preferences()["remember"],
+            "matching_conversations": turns,
+            "saved_facts": facts_out,
+            "pending_reminders": reminders,
+            "pending_tasks": pending_approvals,
+        }
+
     def as_gemini_tools(self) -> list[Any]:
         """Return bound tool functions ready to pass to google-genai GenerateContentConfig(tools=...)."""
         return [
@@ -1406,4 +1437,5 @@ class VoiceToolRegistry:
             self.analyze_comments_and_optimize_script_hook,
             self.add_competitor_channel_to_tracker,
             self.distribute_latest_video_multiplatform,
+            self.search_and_analyze_lifetime_memory,
         ]
